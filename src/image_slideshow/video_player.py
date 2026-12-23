@@ -100,7 +100,8 @@ def build_playlist_command(urls: list[str], socket_path: str, *,
         f"--demuxer-max-bytes={DEMUXER_MAX_BYTES}",
         f"--demuxer-max-back-bytes={DEMUXER_MAX_BACK_BYTES}",
         f"--length={max_seconds:g}",
-        "--keep-open=yes" if loop_playlist else "--keep-open=no",
+        "--keep-open=always" if loop_playlist else "--keep-open=no",
+        "--osd-level=1",
         f"--input-ipc-server={socket_path}",
     ]
     if loop_playlist:
@@ -247,6 +248,9 @@ class MpvSession:
     def set_property(self, name: str, value: object) -> None:
         self._command("set_property", name, value)
 
+    def show_text(self, text: str, duration_ms: int = 1500) -> None:
+        self._command("show-text", text, duration_ms, 1)
+
     def update_overlay(self, bgra: bytes, width: int, height: int) -> None:
         expected_size = width * height * 4
         if len(bgra) != expected_size:
@@ -293,6 +297,7 @@ def play_video(url: str, *, duration_seconds: float | None = None,
                max_seconds: float = 60, fullscreen: bool = True,
                muted: bool = False, player: str | None = None,
                overlay_image: Callable[[], tuple[bytes, int, int]] | None = None,
+               overlay_text: Callable[[], str] | None = None,
                window_id: int | None = None,
                stop_requested: Callable[[], bool] | None = None,
                video_zoom: float = 0) -> bool:
@@ -317,14 +322,30 @@ def play_video(url: str, *, duration_seconds: float | None = None,
                 if stop_requested is not None and stop_requested():
                     break
                 now = time.monotonic()
-                if (overlay_image is not None
-                        and now - last_overlay_update >= 1):
+                if now - last_overlay_update >= 1:
                     try:
-                        bgra, width, height = overlay_image()
-                        session.update_overlay(bgra, width, height)
+                        if overlay_image is not None:
+                            bgra, width, height = overlay_image()
+                            session.update_overlay(bgra, width, height)
+                        elif overlay_text is not None:
+                            session.show_text(overlay_text())
                     except (OSError, RuntimeError, TimeoutError) as exc:
-                        print(f"Camada gráfica do HUD indisponível: {exc}")
-                        overlay_image = None
+                        if overlay_image is not None:
+                            print(
+                                "Camada gráfica do HUD indisponível; "
+                                f"usando texto do mpv: {exc}")
+                            overlay_image = None
+                            if overlay_text is not None:
+                                try:
+                                    session.show_text(overlay_text())
+                                except (OSError, RuntimeError, TimeoutError) as osd_exc:
+                                    print(
+                                        "HUD textual do mpv indisponível: "
+                                        f"{osd_exc}")
+                                    overlay_text = None
+                        else:
+                            print(f"HUD textual do mpv indisponível: {exc}")
+                            overlay_text = None
                     last_overlay_update = now
                 time.sleep(0.1)
         except (OSError, RuntimeError, TimeoutError) as exc:

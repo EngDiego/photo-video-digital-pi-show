@@ -10,8 +10,8 @@ from image_slideshow.shared_album import (
     extract_title, select_items, video_url,
 )
 from image_slideshow.slideshow_pi import (
-    AlbumCollection, WEATHER_EMOJI, Weather, _portrait_zoom, load_config,
-    wind_direction,
+    AlbumCollection, WEATHER_EMOJI, Weather, _portrait_zoom, _video_hud_text,
+    load_config, wind_direction,
 )
 from image_slideshow.video_player import (
     MpvSession, build_command, build_playlist_command, play_seconds,
@@ -412,9 +412,10 @@ class TestVideoPlayer(unittest.TestCase):
             "/tmp/mpv.sock",
             max_seconds=30, fullscreen=False, muted=False, hidden=True)
         self.assertIn("--window-minimized=yes", cmd)
-        self.assertIn("--keep-open=yes", cmd)
+        self.assertIn("--keep-open=always", cmd)
         self.assertIn("--loop-playlist=inf", cmd)
         self.assertIn("--prefetch-playlist", cmd)
+        self.assertIn("--osd-level=1", cmd)
         self.assertIn("--input-ipc-server=/tmp/mpv.sock", cmd)
         self.assertIn("--mute=yes", cmd)
         self.assertEqual(cmd[-2:],
@@ -465,6 +466,35 @@ class TestVideoPlayer(unittest.TestCase):
             self.assertEqual(options["stride"], 4)
             with open(options["file"], "rb") as overlay_file:
                 self.assertEqual(overlay_file.read(), bytes((10, 20, 30, 40)))
+
+    def test_mpv_show_text_sends_osd_command(self):
+        session = MpvSession.__new__(MpvSession)
+        session._command = Mock()
+
+        session.show_text("HUD de teste", 1200)
+
+        session._command.assert_called_once_with(
+            "show-text", "HUD de teste", 1200, 1)
+
+    def test_video_hud_text_fallback_includes_weather(self):
+        weather = Weather(0, 0)
+        weather.temperature = 21
+        weather.code = 0
+        weather.wind_speed = 3
+        weather.wind_direction_degrees = 90
+        hud = SimpleNamespace(
+            city="Porto",
+            options={
+                "show_current_temperature": True,
+                "show_wind": True,
+                "show_sunrise": True,
+                "forecast_days": 5,
+            },
+        )
+
+        text = _video_hud_text(hud, weather)
+
+        self.assertIn("Porto · 21° · céu limpo · vento 3 m/s L", text)
 
     def test_play_seconds_caps_at_max(self):
         self.assertEqual(play_seconds(30.5, 60), 30.5)
