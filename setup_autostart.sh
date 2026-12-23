@@ -59,6 +59,15 @@ if [[ -n "${1:-}" ]]; then
   exit 1
 fi
 
+if [[ ! -f "$SCRIPT_DIR/config.yaml" ]]; then
+  if [[ ! -f "$SCRIPT_DIR/config.example.yaml" ]]; then
+    echo "Error: config.yaml and config.example.yaml are both missing." >&2
+    exit 1
+  fi
+  cp "$SCRIPT_DIR/config.example.yaml" "$SCRIPT_DIR/config.yaml"
+  echo "Created config.yaml from config.example.yaml; edit it before starting."
+fi
+
 find_uv() {
   if command -v uv >/dev/null 2>&1; then
     command -v uv
@@ -114,6 +123,7 @@ cat > "$LAUNCHER" <<EOF
 set -euo pipefail
 
 export PATH="\$HOME/.local/bin:\$HOME/.cargo/bin:\$PATH"
+export PYTHONUNBUFFERED=1
 
 # Wait for the network after boot (up to 60s) before fetching the album.
 if command -v getent >/dev/null 2>&1; then
@@ -130,7 +140,16 @@ exec >>$LOG_FILE_Q 2>&1
 echo "=== Starting Photo Video Digital Pi Show at \$(date -Is) ==="
 
 cd $SCRIPT_DIR_Q
-exec $UV_BIN_Q run --no-sync python main.py --fullscreen
+while true; do
+  if $UV_BIN_Q run --no-sync python main.py --fullscreen; then
+    echo "Photo Video Digital Pi Show exited normally."
+    exit 0
+  else
+    status=\$?
+    echo "Photo Video Digital Pi Show exited with status \$status; retrying in 10 seconds."
+    sleep 10
+  fi
+done
 EOF
 chmod +x "$LAUNCHER"
 

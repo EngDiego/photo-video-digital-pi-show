@@ -23,6 +23,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+from urllib.parse import parse_qs, urlparse
 
 import requests
 
@@ -76,6 +77,10 @@ def display_url(url: str, width: int = 1920, height: int = 1080) -> str:
 # video/mp4 with Content-Disposition attachment, and =dv on a photo
 # item answered 404. None of this is an official, documented API.
 VIDEO_QUALITIES = ("m18", "m22", "dv")
+ALBUM_PAGE_RPC = "snAcKc"
+MAX_ALBUM_PAGES = 100
+ALBUM_PAGINATION_BUDGET_SECONDS = 20
+ALBUM_PAGE_TIMEOUT_SECONDS = 8
 
 
 def video_url(url: str, quality: str = "m22") -> str:
@@ -213,8 +218,18 @@ def _capture_location(raw: list) -> str | None:
     return visit(raw)
 
 
-def _extract_ds1_items(page_html: str) -> list | None:
-    """Parse the item array out of the 'ds:1' data chunk, if present."""
+def _album_page_data(data: object) -> tuple[list, str | None] | None:
+    if not isinstance(data, list) or len(data) < 2:
+        return None
+    items = data[1]
+    if not isinstance(items, list):
+        return None
+    token = data[2] if len(data) > 2 and isinstance(data[2], str) else None
+    return items, token or None
+
+
+def _extract_ds1_page(page_html: str) -> tuple[list, str | None] | None:
+    """Parse the first page's items and optional continuation token."""
     marker = page_html.find("key: 'ds:1'")
     if marker < 0:
         marker = page_html.find('key: "ds:1"')
@@ -251,12 +266,46 @@ def _extract_ds1_items(page_html: str) -> list | None:
                     data = json.loads(page_html[start:pos + 1])
                 except ValueError:
                     return None
-                # data[1] is the item list on current pages.
-                if (isinstance(data, list) and len(data) > 1
-                        and isinstance(data[1], list)):
-                    return data[1]
-                return None
+                return _album_page_data(data)
     return None
+
+
+def _extract_ds1_items(page_html: str) -> list | None:
+    """Parse the item array out of the 'ds:1' data chunk, if present."""
+    page = _extract_ds1_page(page_html)
+    return page[0] if page is not None else None
+
+
+def _parse_album_rpc_page(
+    response_text: str,
+) -> tuple[list, str | None] | None:
+    """Parse a batchexecute continuation response, if recognized."""
+    for line in response_text.splitlines():
+        if not line.startswith("[[") or "wrb.fr" not in line:
+            continue
+        try:
+            envelope = json.loads(line)
+            payload_text = envelope[0][2]
+            if not isinstance(payload_text, str):
+                continue
+            payload = json.loads(payload_text)
+        except (IndexError, TypeError, ValueError):
+            continue
+        page = _album_page_data(payload)
+        if page is not None:
+            return page
+    return None
+
+
+def _media_items_from_raw(raw_items: list) -> list[MediaItem]:
+    seen: dict[str, MediaItem] = {}
+    for raw in raw_items:
+        item = _item_from_ds1(raw)
+        if item is not None:
+            seen.setdefault(item.url, item)
+    items = list(seen.values())
+    pw_items = [item for item in items if "/pw/" in item.url]
+    return pw_items or items
 
 
 def _item_from_ds1(raw) -> MediaItem | None:
@@ -301,17 +350,9 @@ def extract_media_items(page_html: str) -> list[MediaItem]:
     shape, falls back to the plain URL scan, which can only see
     posters, so every item is then treated as a photo.
     """
-    raw_items = _extract_ds1_items(page_html)
-    if raw_items:
-        seen: dict[str, MediaItem] = {}
-        for raw in raw_items:
-            item = _item_from_ds1(raw)
-            if item is not None:
-                seen.setdefault(item.url, item)
-        items = list(seen.values())
-        pw_items = [i for i in items if "/pw/" in i.url]
-        if pw_items:
-            return pw_items
+    page = _extract_ds1_page(page_html)
+    if page is not None:
+        items = _media_items_from_raw(page[0])
         if items:
             return items
     return [MediaItem(url=url) for url in extract_photo_urls(page_html)]
@@ -393,6 +434,95 @@ class SharedAlbum:
     def video_items(self) -> list[MediaItem]:
         return [i for i in self.items if i.is_video]
 
+    def _fetch_all_album_items(self, response: requests.Response) -> list[MediaItem]:
+        page = _extract_ds1_page(response.text)
+        if page is None:
+            return extract_media_items(response.text)
+
+        first_items, next_token = page
+        items_by_url = {
+            item.url: item for item in _media_items_from_raw(first_items)
+        }
+        if not next_token:
+            return list(items_by_url.values())
+
+        parsed_url = urlparse(response.url)
+        album_id = parsed_url.path.rstrip("/").split("/")[-1]
+        share_key = parse_qs(parsed_url.query).get("key", [None])[0]
+        if (parsed_url.hostname != "photos.google.com"
+                or not album_id or not share_key):
+            print(
+                "Album has additional pages, but its public continuation "
+                "details were unavailable; using the first page.")
+            return list(items_by_url.values())
+
+        seen_tokens = {next_token}
+        deadline = time.monotonic() + ALBUM_PAGINATION_BUDGET_SECONDS
+        for page_number in range(2, MAX_ALBUM_PAGES + 1):
+            if time.monotonic() >= deadline:
+                print(
+                    f"Album pagination stopped after {page_number - 1} "
+                    "pages to keep startup responsive.")
+                break
+            request_payload = json.dumps(
+                [album_id, next_token, None, share_key],
+                separators=(",", ":"),
+            )
+            form_payload = json.dumps(
+                [[[
+                    ALBUM_PAGE_RPC, request_payload, None, "generic",
+                ]]],
+                separators=(",", ":"),
+            )
+            timeout = min(
+                ALBUM_PAGE_TIMEOUT_SECONDS,
+                max(1, deadline - time.monotonic()),
+            )
+            try:
+                page_response = self.session.post(
+                    "https://photos.google.com/_/PhotosUi/data/batchexecute",
+                    params={"rpcids": ALBUM_PAGE_RPC, "rt": "c"},
+                    data={"f.req": form_payload},
+                    headers={
+                        "User-Agent": USER_AGENT,
+                        "Content-Type": (
+                            "application/x-www-form-urlencoded;charset=UTF-8"
+                        ),
+                        "Referer": response.url,
+                    },
+                    timeout=timeout,
+                )
+                page_response.raise_for_status()
+            except requests.RequestException as exc:
+                print(
+                    f"Could not load album page {page_number}; keeping "
+                    f"{len(items_by_url)} items already found: {exc}")
+                break
+
+            next_page = _parse_album_rpc_page(page_response.text)
+            if next_page is None:
+                print(
+                    f"Could not parse album page {page_number}; keeping "
+                    f"{len(items_by_url)} items already found.")
+                break
+            raw_items, continuation = next_page
+            if not raw_items:
+                break
+            for item in _media_items_from_raw(raw_items):
+                items_by_url.setdefault(item.url, item)
+            if not continuation or continuation in seen_tokens:
+                break
+            seen_tokens.add(continuation)
+            next_token = continuation
+        else:
+            print(
+                f"Album pagination reached the {MAX_ALBUM_PAGES}-page "
+                "safety limit.")
+
+        items = list(items_by_url.values())
+        pw_items = [item for item in items if "/pw/" in item.url]
+        return pw_items or items
+
     def refresh(self, force: bool = False) -> list[MediaItem]:
         """Fetch the album page and update the item list.
 
@@ -414,7 +544,7 @@ class SharedAlbum:
             if self.items:
                 return self.items
             raise
-        items = extract_media_items(resp.text)
+        items = self._fetch_all_album_items(resp)
         if items:
             self.items = items
             self.title = extract_title(resp.text)

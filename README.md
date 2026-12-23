@@ -32,16 +32,25 @@ display.
   photo remains visible while the slideshow retries.
 - Optional interleaving shows a configured number of photos before each
   shuffled video.
-- **Same-month archive priority:** when enabled, photos and videos dated in
-  the current month from any previous year are shown before the remaining
-  items. This priority is applied separately to photos and videos when
-  photo/video interleaving is enabled. Items without a recognized date remain
-  in the regular randomized rotation.
+- **Weighted archive rotation:** capture dates affect the random order without
+  blocking other items. Previous-year items receive more weight than current-
+  year or undated items, older years receive progressively more weight, and
+  same-month archives receive an additional boost when enabled. Every item
+  remains in the rotation, and newly discovered items can join the active
+  cycle. Weights are applied separately to photos and videos when
+  photo/video interleaving is enabled.
+- Recently shown media is remembered as compact identifiers in a bounded
+  in-memory history (up to 25,000 items). Items already shown stay strongly
+  deprioritized for the rest of the local day, even after many other items
+  have played, but are never excluded. The history contains no image or video
+  data, is cleared on the next local calendar day, and does not write to the
+  Raspberry Pi's SSD.
 - Photos use a configurable rendition size and a smooth crossfade. Portrait
   photos fill the screen with a blurred background made from the same photo.
 - Videos stream through **mpv** (preferred) or **ffplay**. mpv is used for
-  portrait-video zoom and for persistent video playlists. Playback duration,
-  video quality, zoom, and audio are configurable.
+  portrait-video zoom and for persistent video playlists. Playlist items
+  advance as soon as playback ends instead of holding the final frame.
+  Playback duration, video quality, zoom, and audio are configurable.
 - When using mpv, the pygame HUD is rendered over the video as a transparent
   bitmap where supported. On display backends that do not support the bitmap
   overlay, or if mpv reports an overlay error while loading, the slideshow
@@ -61,21 +70,60 @@ display.
   are omitted rather than replaced with the current date or another guess.
 - Weather data comes from [Open-Meteo](https://open-meteo.com/), requires no
   API key, and is cached for 30 minutes by default.
+- Optional health monitoring sends a startup POST with the app version and
+  hostname, then periodic HTTP GET heartbeats to healthchecks.io from a
+  background thread. Relevant failures use a rate-limited `/fail` POST; HTTP
+  calls never block slideshow rendering.
 - The `setup_autostart.sh` script configures the slideshow to start with a
-  Raspberry Pi graphical session using labwc or XDG autostart.
+  Raspberry Pi graphical session using labwc or XDG autostart and retries
+  after unexpected application errors.
+
+## Viewing quality and rotation rules
+
+The rotation is designed to feel varied and continuous rather than like a
+strict queue. Each cycle shuffles items without repeats, while capture-date
+weights make older memories and same-month archives more likely to appear
+earlier. Media already shown remains strongly deprioritized for the rest of
+the local day, reducing same-day repetition while still allowing an item to
+return when the rest of the rotation has been seen. This is a preference, not
+a gate: current photos and items without dates remain eligible throughout the
+rotation, and new album items join the active cycle after refresh. That
+balance brings older memories back without letting missing Google Photos
+metadata hide a picture or hold the slideshow waiting for a category to
+finish.
+
+When photo/video interleaving is enabled, photos and videos are shuffled
+separately so one media type cannot consume the other's rotation. The
+configurable photo-to-video ratio controls their rhythm, keeping the display
+from feeling either repetitive or dominated by long videos.
+
+Photos are preloaded before a transition so network delays do not replace the
+current image with a blank screen. Videos stream with a bounded in-memory
+cache, and their configured playback limit starts after playback begins;
+a separate startup watchdog handles a stalled player. The HUD is refreshed
+during video startup and has an mpv text-OSD fallback if the bitmap overlay
+fails. Capture labels use only dates and places present in the album metadata,
+so missing information is omitted instead of guessed. Together, these rules
+help keep the frame responsive, truthful, visually varied, and comfortable to
+leave running.
 
 ## How it works
 
-`src/shared_album.py` resolves a shared-album link and parses
-the public page. It filters profile images, deduplicates items, and reads
-dimensions and media type from the page's embedded `ds:1` data. A video
-record includes its duration and poster URL. The parser also reads an
-available timestamp and timezone offset for archive prioritization, along
-with an explicitly named place or geographic coordinates when provided.
+`src/shared_album.py` resolves a shared-album link and parses the public page.
+It follows the public page's continuation token to request additional
+300-item pages (up to 100 pages and a 20-second time budget), filters profile
+images, and deduplicates media across pages. It reads dimensions and media
+type from the embedded `ds:1` data. A video record includes its duration and
+poster URL. The parser also reads an available timestamp and timezone offset
+for archive prioritization, along with an explicitly named place or
+geographic coordinates when provided.
 
-The `ds:1` structure and video URLs are undocumented implementation details
-of the public Google Photos page, not an official API. If Google changes the
-page format, parsing or video playback may need to be updated.
+The `ds:1` structure, continuation request, and video URLs are undocumented
+implementation details of the public Google Photos page, not an official API.
+Pagination stops safely if a request fails, its response cannot be parsed, or
+the time/page limit is reached; items already fetched remain available. If
+Google changes the page format, parsing or video playback may need to be
+updated.
 
 `src/slideshow_pi.py` manages the randomized rotation, pygame display, HUD,
 weather, and album refresh. `src/video_player.py` streams videos through mpv
@@ -123,9 +171,13 @@ exits.
    cd photo-video-digital-pi-show
    ```
 
-4. Edit `config.yaml` and replace `https://photos.app.goo.gl/YOUR_ALBUM` with
-   the shared link for your album. Adjust the city, latitude, longitude, and
-   other settings as needed.
+4. Create your private config from the example, then replace
+   `https://photos.app.goo.gl/YOUR_ALBUM` with the shared link for your album.
+   Adjust the city, latitude, longitude, and other settings as needed:
+
+   ```bash
+   cp config.example.yaml config.yaml
+   ```
 5. On 32-bit Raspberry Pi OS, install the system libraries needed to build
    pygame:
 
@@ -149,10 +201,42 @@ exits.
    ```
 
    Autostart logs are written to
-   `~/.local/state/photo-video-digital-pi-show/autostart.log`. Remove the autostart
-   configuration with `./setup_autostart.sh --remove`. When updating from the
-   previous `image-slideshow` app name, the script removes its legacy autostart
-   entries to prevent duplicate launches; existing logs are left untouched.
+   `~/.local/state/photo-video-digital-pi-show/autostart.log`. Unexpected
+   application errors are recorded and retried after 10 seconds. Remove the
+   autostart configuration with `./setup_autostart.sh --remove`. When updating
+   from the previous `image-slideshow` app name, the script removes its legacy
+   autostart entries to prevent duplicate launches; existing logs are left
+   untouched.
+
+### Healthchecks.io monitoring
+
+1. Create a free account at [healthchecks.io](https://healthchecks.io/).
+2. Add a check with a **5-minute period** and **10-minute grace time**. The
+   project sends its heartbeat every five minutes by default, so the grace
+   period allows one missed ping before the check is marked down.
+3. Keep the ping URL private. The recommended setup stores it in `.env` on the
+   Raspberry Pi. Start with the placeholder template if needed:
+
+   ```bash
+   cp .env.example .env
+   nano .env
+   ```
+
+   Set `HEALTHCHECKS_PING_URL` to the real URL from your check. The URL can
+   also be placed directly in the ignored, device-specific `config.yaml` as
+   the value of `healthchecks.ping_url_env`. Never put it in
+   `config.example.yaml`, commit it, or paste it into logs or screenshots.
+4. In `config.yaml`, set `healthchecks.enabled: true`. The generic settings
+   are `healthchecks.interval_seconds: 300` and
+   `healthchecks.ping_url_env: HEALTHCHECKS_PING_URL`. For a private local
+   config, `ping_url_env` also accepts the HTTPS ping URL itself.
+
+The app sends a startup POST containing its version and hostname, then HTTP
+GET heartbeats on the configured interval. Unhandled exceptions, three
+consecutive media-loading failures, and a video playback watchdog timeout
+send a short POST to the check's `/fail` endpoint. Failure notifications are
+limited to one every ten minutes. Healthcheck requests use a five-second
+timeout on a daemon thread; failures are logged without stopping the slideshow.
 
 ## Running manually
 
@@ -234,9 +318,12 @@ hud:
 `photos_per_video` controls how many photos are shown before each video; use
 `0` or omit it to shuffle all items without fixed interleaving.
 
-`same_month_archive_priority` defaults to `true`. It prioritizes available
-items from the current calendar month in previous years, then randomizes the
-rest. It does not exclude items without a recognized date.
+`same_month_archive_priority` defaults to `true`. It adds extra weight to
+available items from the current calendar month in previous years. Capture
+dates from previous years are already weighted above current-year dates, with
+older years receiving more weight; items without a recognized date still
+participate in every shuffle cycle and are never excluded. New album items are
+added to the active rotation when the album refreshes.
 
 `orientation` filters by aspect ratio: `landscape` includes items wider than
 they are tall; `portrait` includes items taller than they are wide; and
@@ -282,6 +369,10 @@ Tests use synthetic album-page HTML and do not require network access.
 
 - A public shared-album page is not an official Google Photos API. Its
   structure can change without notice, requiring parser updates.
+- Large albums are paginated on a best-effort basis, up to 100 pages or the
+  20-second time budget. If Google limits or changes its public continuation
+  response, the slideshow keeps the pages already loaded; some older items may
+  remain unavailable until the parser is updated.
 - The timestamp exposed in the page is used for monthly archive priority; it
   is not guaranteed to match the original EXIF capture time and may be absent.
 - The public page may not expose every item from very large albums in one
@@ -295,3 +386,11 @@ Tests use synthetic album-page HTML and do not require network access.
   change or expire; a failed video is skipped.
 - The full-quality `dv` rendition may take longer to start than the
   stream-friendly `m18` and `m22` renditions.
+
+## Project recognition
+
+Designed and developed by **Diego Soprana Gomes**, Data and Software
+Engineer.
+
+- [LinkedIn](https://www.linkedin.com/in/engdiegogomes/)
+- [GitHub](https://github.com/EngDiego)

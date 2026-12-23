@@ -19,14 +19,19 @@ Example:
 from __future__ import annotations
 
 import argparse
+import atexit
+import hashlib
 import io
 import math
 import os
 import random
+import re
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import pygame
@@ -34,6 +39,9 @@ import requests
 import yaml
 from PIL import Image, ImageChops, ImageFilter
 
+from healthcheck import (
+    HealthcheckMonitor, install_exception_hooks, load_dotenv,
+)
 from shared_album import (VIDEO_QUALITIES, MediaItem, SharedAlbum,
                           display_url, select_items, video_url)
 from video_player import MpvSession, find_player, play_video
@@ -175,27 +183,30 @@ def load_font(size: int, family: str = "ubuntu",
 
 
 class ShuffleBag:
-    """Random order without repeats, with optional items shown first."""
+    """Random order without repeats, with optional weighted preferences."""
 
     def __init__(self, items, rng=None,
-                 priority: Callable[[MediaItem], bool] | None = None):
+                 priority: Callable[[MediaItem], bool] | None = None,
+                 weight: Callable[[MediaItem], float] | None = None):
         self._rng = rng or random.Random()
         self._items = list(items)
         self._bag: list = []
         self._last = None
         self._priority = priority
+        self._weight = weight
 
     def _shuffled(self, items):
-        if self._priority is None:
-            bag = list(items)
-            self._rng.shuffle(bag)
-            return bag
+        def weighted_key(item):
+            item_weight = self._weight(item) if self._weight else 1.0
+            if self._priority is not None and self._priority(item):
+                item_weight += 1.0
+            item_weight = max(item_weight, 0.01)
+            random_value = max(self._rng.random(), 1e-12)
+            return -math.log(random_value) / item_weight
 
-        preferred = [item for item in items if self._priority(item)]
-        remaining = [item for item in items if not self._priority(item)]
-        self._rng.shuffle(preferred)
-        self._rng.shuffle(remaining)
-        return remaining + preferred
+        # A weighted random permutation gives preferred items better odds of
+        # appearing early without holding other items back until they finish.
+        return sorted(items, key=weighted_key, reverse=True)
 
     def set_items(self, items):
         new = [i for i in items if i not in self._items]
@@ -223,13 +234,47 @@ class ShuffleBag:
         return len(self._items)
 
 
+class DailyDisplayHistory:
+    """Keep a bounded, in-memory record of recently shown media IDs."""
+
+    def __init__(self, max_entries: int = 25000):
+        self.max_entries = max_entries
+        self._day = date.today()
+        self._shown: OrderedDict[bytes, None] = OrderedDict()
+
+    def _reset_for_new_day(self) -> None:
+        today = date.today()
+        if today != self._day:
+            self._day = today
+            self._shown.clear()
+
+    @staticmethod
+    def _media_id(item: MediaItem) -> bytes:
+        return hashlib.blake2s(item.url.encode("utf-8"), digest_size=12).digest()
+
+    def repeat_weight(self, item: MediaItem) -> float:
+        self._reset_for_new_day()
+        return 0.05 if self._media_id(item) in self._shown else 1.0
+
+    def mark_shown(self, item: MediaItem) -> None:
+        self._reset_for_new_day()
+        media_id = self._media_id(item)
+        self._shown[media_id] = None
+        self._shown.move_to_end(media_id)
+        while len(self._shown) > self.max_entries:
+            self._shown.popitem(last=False)
+
+
 class InterleavedShuffleBag:
     """Rotate `photos_per_video` random photos, then one random video."""
 
     def __init__(self, photos, videos, photos_per_video: int, rng=None,
-                 priority: Callable[[MediaItem], bool] | None = None):
-        self._photo_bag = ShuffleBag(photos, rng=rng, priority=priority)
-        self._video_bag = ShuffleBag(videos, rng=rng, priority=priority)
+                 priority: Callable[[MediaItem], bool] | None = None,
+                 weight: Callable[[MediaItem], float] | None = None):
+        self._photo_bag = ShuffleBag(
+            photos, rng=rng, priority=priority, weight=weight)
+        self._video_bag = ShuffleBag(
+            videos, rng=rng, priority=priority, weight=weight)
         self._photos_per_video = photos_per_video
         self._photos_shown = 0
 
@@ -522,7 +567,10 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
                           muted: bool, refresh_seconds: int,
                           city: str, window_id: int | None,
                           portrait_video_zoom: float,
-                          orientation: str) -> None:
+                          orientation: str,
+                          on_shown: Callable[[MediaItem], None] | None = None,
+                          on_failure: Callable[[str], None] | None = None,
+                          ) -> None:
     """Play a shuffled video list in one persistent mpv window."""
     screen_size = screen.get_size()
     items = [bag.next() for _ in range(bag.total)]
@@ -587,12 +635,16 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
 
         session.wait_for_frame(on_wait=update_startup_hud)
         session.show(muted=muted)
+        if on_shown is not None:
+            on_shown(first)
     except (RuntimeError, TimeoutError, OSError) as exc:
         if session is not None:
             session.close()
         print(f"Could not start the video playlist with HUD; "
               f"falling back to individual playback: {exc}")
         for item in items:
+            if on_shown is not None:
+                on_shown(item)
             play_video(
                 video_url(item.url, quality),
                 duration_seconds=item.duration_seconds,
@@ -607,6 +659,7 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
                 window_id=window_id,
                 video_zoom=_portrait_zoom(
                     item, portrait_video_zoom),
+                on_failure=on_failure,
             )
         return
 
@@ -616,6 +669,9 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
     last_osd = 0.0
     last_zoom_check = 0.0
     last_playlist_position = 0
+    last_progress_check = 0.0
+    last_playback_position: float | None = None
+    last_playback_progress = time.monotonic()
     try:
         while session.process.poll() is None:
             for event in pygame.event.get():
@@ -636,6 +692,8 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
                         and playlist_position != last_playlist_position
                         and 0 <= playlist_position < len(items)):
                     current_item = items[playlist_position]
+                    if on_shown is not None:
+                        on_shown(current_item)
                     try:
                         session.set_property(
                             "video-zoom",
@@ -647,6 +705,24 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
                         print(f"Could not adjust portrait video: {exc}")
                         zoom_update_failed = True
                 last_zoom_check = now + (1 if zoom_update_failed else 0)
+            if now - last_progress_check >= 5:
+                try:
+                    playback_position = session.get_property("time-pos")
+                except (RuntimeError, TimeoutError, OSError):
+                    playback_position = None
+                if isinstance(playback_position, (int, float)):
+                    if (last_playback_position is None
+                            or playback_position != last_playback_position):
+                        last_playback_position = float(playback_position)
+                        last_playback_progress = now
+                    elif now - last_playback_progress >= 120:
+                        message = (
+                            "mpv playlist playback position did not advance "
+                            "for 120 seconds.")
+                        if on_failure is not None:
+                            on_failure(message)
+                        raise RuntimeError(message)
+                last_progress_check = now
             if now - last_osd >= 1:
                 try:
                     if bitmap_overlay:
@@ -1064,6 +1140,46 @@ def load_config(config_path: str) -> tuple[list[str], dict, dict]:
 
     if not isinstance(config, dict):
         raise ValueError(f"{config_path} must contain a YAML object.")
+    healthchecks = config.get("healthchecks", {})
+    if not isinstance(healthchecks, dict):
+        raise ValueError(
+            f"{config_path}: 'healthchecks' must be an object.")
+    allowed_healthcheck_options = {
+        "enabled", "interval_seconds", "ping_url_env",
+    }
+    unknown_healthcheck_options = (
+        healthchecks.keys() - allowed_healthcheck_options)
+    if unknown_healthcheck_options:
+        unknown = ", ".join(sorted(unknown_healthcheck_options))
+        raise ValueError(
+            f"{config_path}: unknown healthchecks option(s): {unknown}")
+    healthchecks = {
+        "enabled": healthchecks.get("enabled", False),
+        "interval_seconds": healthchecks.get("interval_seconds", 300),
+        "ping_url_env": healthchecks.get(
+            "ping_url_env", "HEALTHCHECKS_PING_URL"),
+    }
+    if not isinstance(healthchecks["enabled"], bool):
+        raise ValueError(
+            f"{config_path}: 'healthchecks.enabled' must be a boolean.")
+    if (isinstance(healthchecks["interval_seconds"], bool)
+            or not isinstance(healthchecks["interval_seconds"], int)
+            or healthchecks["interval_seconds"] <= 0):
+        raise ValueError(
+            f"{config_path}: 'healthchecks.interval_seconds' must be a "
+            "positive integer.")
+    ping_url_env = healthchecks["ping_url_env"]
+    if not isinstance(ping_url_env, str):
+        raise ValueError(
+            f"{config_path}: 'healthchecks.ping_url_env' must be an "
+            "environment variable name or an HTTPS ping URL.")
+    ping_url_env = ping_url_env.strip()
+    if (not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ping_url_env)
+            and not re.fullmatch(r"https://[^/\s]+(?:/\S*)?", ping_url_env)):
+        raise ValueError(
+            f"{config_path}: 'healthchecks.ping_url_env' must be an "
+            "environment variable name or an HTTPS ping URL.")
+
     albums = config.get("albums")
     if (not isinstance(albums, list) or not albums
             or any(not isinstance(url, str) or not url.strip()
@@ -1198,6 +1314,7 @@ def load_config(config_path: str) -> tuple[list[str], dict, dict]:
             f"{config_path}: 'hud.forecast_text_row_gap_ratio' must be "
             "between 0.08 and 0.18.")
 
+    settings["_healthchecks"] = healthchecks
     return [url.strip() for url in albums], settings, hud_options
 
 
@@ -1207,6 +1324,7 @@ def _env_flag(name: str) -> bool:
 
 
 def main() -> int:
+    load_dotenv(Path.cwd() / ".env")
     config_parser = argparse.ArgumentParser(add_help=False)
     config_parser.add_argument(
         "--config",
@@ -1217,6 +1335,20 @@ def main() -> int:
             config_args.config)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+    try:
+        app_version = version("photo-video-digital-pi-show")
+    except PackageNotFoundError:
+        app_version = "unknown"
+    health_options = settings["_healthchecks"]
+    healthcheck = HealthcheckMonitor(
+        enabled=health_options["enabled"],
+        interval_seconds=health_options["interval_seconds"],
+        ping_url_env=health_options["ping_url_env"],
+        version=app_version,
+    )
+    healthcheck.start()
+    install_exception_hooks(healthcheck)
+    atexit.register(healthcheck.stop)
 
     env_mode = ("videos" if _env_flag("IMAGE_SLIDESHOW_VIDEOS_ONLY")
                 else "photos" if _env_flag("IMAGE_SLIDESHOW_NO_VIDEOS")
@@ -1332,16 +1464,32 @@ def main() -> int:
         args.lat, args.lon, forecast_days=hud_options["forecast_days"],
         language=hud_options["language"])
     photos_per_video = settings.get("photos_per_video") or 0
-    today = date.today()
+    display_history = DailyDisplayHistory()
 
     def is_same_month_archive(item: MediaItem) -> bool:
         capture_date = item.capture_date
+        today = date.today()
         return (
             capture_date is not None
             and capture_date.month == today.month
             and capture_date.year < today.year
         )
 
+    def rotation_weight(item: MediaItem) -> float:
+        capture_date = item.capture_date
+        if capture_date is None:
+            capture_weight = 1.0
+        else:
+            today = date.today()
+            if capture_date.year >= today.year:
+                capture_weight = 1.5
+            else:
+                years_ago = today.year - capture_date.year
+                capture_weight = min(
+                    2.0 + 0.25 * (years_ago - 1), 3.5)
+        return capture_weight * display_history.repeat_weight(item)
+
+    today = date.today()
     priority = (
         is_same_month_archive
         if settings.get("same_month_archive_priority", True)
@@ -1355,9 +1503,11 @@ def main() -> int:
         )
     bag = (
         InterleavedShuffleBag(
-            photos, videos, photos_per_video, priority=priority)
+            photos, videos, photos_per_video,
+            priority=priority, weight=rotation_weight)
         if mode == "all" and photos_per_video > 0
-        else ShuffleBag(selected_items, priority=priority)
+        else ShuffleBag(
+            selected_items, priority=priority, weight=rotation_weight)
     )
 
     shown = 0
@@ -1382,8 +1532,11 @@ def main() -> int:
                 window_id=_pygame_window_id(),
                 portrait_video_zoom=settings.get("portrait_video_zoom", 0),
                 orientation=orientation,
+                on_shown=display_history.mark_shown,
+                on_failure=healthcheck.report_failure,
             )
         except (RuntimeError, TimeoutError, OSError) as exc:
+            healthcheck.report_failure(f"Video playlist failed: {exc}")
             print(f"Could not switch videos with mpv: {exc}")
             pygame.quit()
             return 1
@@ -1407,6 +1560,7 @@ def main() -> int:
     # Start ready to switch, so the first item (photo or video)
     # appears immediately instead of after one interval.
     last_switch = time.monotonic() - args.interval
+    consecutive_media_failures = 0
 
     running = True
 
@@ -1432,15 +1586,22 @@ def main() -> int:
         if next_preloaded is None and fade_started is None:
             try:
                 next_preloaded = fetch_next()
+                consecutive_media_failures = 0
             except (OSError, requests.RequestException, ValueError) as exc:
                 print(f"Could not preload the next item: {exc}")
                 next_preloaded = None
+                consecutive_media_failures += 1
+                if consecutive_media_failures == 3:
+                    healthcheck.report_failure(
+                        "Media loading failed repeatedly: "
+                        f"{exc.__class__.__name__}")
                 time.sleep(1)  # Back off; current photo stays on screen.
 
         if now - last_switch >= args.interval and next_preloaded is not None:
             item, surface = next_preloaded
             next_preloaded = None
             shown += 1
+            display_history.mark_shown(item)
             if item.is_video:
                 # The pygame HUD is sent as a transparent bitmap overlay.
                 duration = item.duration_seconds
@@ -1465,6 +1626,7 @@ def main() -> int:
                     stop_requested=stop_video_requested,
                     video_zoom=_portrait_zoom(
                         item, settings.get("portrait_video_zoom", 0)),
+                    on_failure=healthcheck.report_failure,
                 )
                 # Redraw the photo underneath once the player exits.
                 previous_surface = None

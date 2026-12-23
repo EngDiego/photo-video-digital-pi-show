@@ -2,6 +2,7 @@
 
 import os
 import random
+import json
 import unittest
 import tempfile
 from datetime import date
@@ -9,12 +10,14 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from shared_album import (
-    MediaItem, _item_from_ds1, base_id, display_url, extract_media_items,
+    MediaItem, SharedAlbum, _extract_ds1_page, _item_from_ds1,
+    _parse_album_rpc_page, base_id, display_url, extract_media_items,
     extract_photo_urls, extract_title, select_items, video_url,
 )
 from slideshow_pi import (
-    AlbumCollection, ForecastDay, Hud, InterleavedShuffleBag, WEATHER_EMOJI,
-    Weather, ShuffleBag, _media_metadata_lines, _portrait_zoom,
+    AlbumCollection, DailyDisplayHistory, ForecastDay, Hud,
+    InterleavedShuffleBag, WEATHER_EMOJI, Weather, ShuffleBag,
+    _media_metadata_lines, _portrait_zoom,
     _video_hud_text, compose_frame, load_config, photo_fetch_size,
     wind_direction,
 )
@@ -164,6 +167,83 @@ class TestExtractMediaItems(unittest.TestCase):
         self.assertEqual(len(items), 4)
         self.assertTrue(all(not i.is_video for i in items))
 
+    def test_extracts_ds1_continuation_token(self):
+        page_html = DS1_HTML.replace(
+            "],null,null,null,null], sideChannel:",
+            '],"next-page-token",null,null,null], sideChannel:',
+        )
+
+        page = _extract_ds1_page(page_html)
+
+        self.assertIsNotNone(page)
+        self.assertEqual(len(page[0]), 4)
+        self.assertEqual(page[1], "next-page-token")
+
+    def test_parses_batchexecute_album_page(self):
+        raw_item = [
+            "older-photo",
+            ["https://lh3.googleusercontent.com/pw/OLDER", 800, 600],
+            1546300800000,
+            "hash",
+            0,
+            1546300800000,
+            [],
+            [],
+            2,
+            {},
+        ]
+        payload = json.dumps([None, [raw_item], "next-token"])
+        response_text = ")]}'\n\n" + json.dumps(
+            [["wrb.fr", "snAcKc", payload, None, None, None, "generic"]])
+
+        page = _parse_album_rpc_page(response_text)
+
+        self.assertEqual(page, ([raw_item], "next-token"))
+
+    def test_shared_album_fetches_continuation_pages(self):
+        page_html = DS1_HTML.replace(
+            "],null,null,null,null], sideChannel:",
+            '],"first-page-token",null,null,null], sideChannel:',
+        )
+        older_item = [
+            "older-photo",
+            ["https://lh3.googleusercontent.com/pw/OLDER", 800, 600],
+            1546300800000,
+            "hash",
+            0,
+            1546300800000,
+            [],
+            [],
+            2,
+            {},
+        ]
+        payload = json.dumps([None, [older_item], None])
+        rpc_response = ")]}'\n\n" + json.dumps(
+            [["wrb.fr", "snAcKc", payload, None, None, None, "generic"]])
+        first_response = Mock(
+            text=page_html,
+            url="https://photos.google.com/share/album-id?key=share-key",
+        )
+        next_response = Mock(text=rpc_response)
+        session = Mock()
+        session.get.return_value = first_response
+        session.post.return_value = next_response
+        album = SharedAlbum(
+            "https://photos.app.goo.gl/example", session=session)
+
+        items = album.refresh(force=True)
+
+        self.assertEqual(len(items), 4)
+        self.assertIn(
+            date(2019, 1, 1),
+            {item.capture_date for item in items},
+        )
+        session.post.assert_called_once()
+        self.assertEqual(
+            session.post.call_args.kwargs["params"],
+            {"rpcids": "snAcKc", "rt": "c"},
+        )
+
     def test_select_items_modes(self):
         items = extract_media_items(DS1_HTML)
         self.assertEqual(len(select_items(items, "all")), 3)
@@ -219,6 +299,10 @@ class TestConfig(unittest.TestCase):
             "  same_month_archive_priority: true\n"
             "  windowed: true\n"
             "  orientation: portrait\n"
+            "healthchecks:\n"
+            "  enabled: true\n"
+            "  interval_seconds: 180\n"
+            "  ping_url_env: CUSTOM_PING_URL\n"
             "hud:\n"
             "  language: en\n"
             "  footer_opacity: 40\n"
@@ -246,6 +330,14 @@ class TestConfig(unittest.TestCase):
         self.assertTrue(settings["same_month_archive_priority"])
         self.assertTrue(settings["windowed"])
         self.assertEqual(settings["orientation"], "portrait")
+        self.assertEqual(
+            settings["_healthchecks"],
+            {
+                "enabled": True,
+                "interval_seconds": 180,
+                "ping_url_env": "CUSTOM_PING_URL",
+            },
+        )
         self.assertEqual(hud["language"], "en")
         self.assertEqual(hud["footer_opacity"], 40)
         self.assertEqual(hud["forecast_days"], 3)
@@ -254,6 +346,74 @@ class TestConfig(unittest.TestCase):
         self.assertFalse(hud["show_seconds"])
         self.assertEqual(hud["font_family"], "noto-sans")
         self.assertEqual(hud["credits_name"], "Photo Video Digital Pi Show")
+
+    def test_healthcheck_config_defaults_are_generic_and_disabled(self):
+        config_content = (
+            "albums:\n"
+            "  - https://photos.app.goo.gl/one\n"
+        )
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".yaml") as config_file:
+            config_file.write(config_content)
+            config_file.flush()
+
+            _, settings, _ = load_config(config_file.name)
+
+        self.assertEqual(
+            settings["_healthchecks"],
+            {
+                "enabled": False,
+                "interval_seconds": 300,
+                "ping_url_env": "HEALTHCHECKS_PING_URL",
+            },
+        )
+
+    def test_healthcheck_config_accepts_private_https_ping_url(self):
+        config_content = (
+            "albums:\n"
+            "  - https://photos.app.goo.gl/one\n"
+            "healthchecks:\n"
+            "  ping_url_env: https://hc-ping.com/private-check\n"
+        )
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".yaml") as config_file:
+            config_file.write(config_content)
+            config_file.flush()
+
+            _, settings, _ = load_config(config_file.name)
+
+        self.assertEqual(
+            settings["_healthchecks"]["ping_url_env"],
+            "https://hc-ping.com/private-check",
+        )
+
+    def test_rejects_invalid_healthcheck_configuration(self):
+        for config_content, option in (
+            (
+                "albums:\n  - https://photos.app.goo.gl/one\n"
+                "healthchecks:\n  enabled: \"yes\"\n",
+                "healthchecks.enabled",
+            ),
+            (
+                "albums:\n  - https://photos.app.goo.gl/one\n"
+                "healthchecks:\n  interval_seconds: 0\n",
+                "healthchecks.interval_seconds",
+            ),
+            (
+                "albums:\n  - https://photos.app.goo.gl/one\n"
+                "healthchecks:\n  ping_url_env: invalid-name\n",
+                "healthchecks.ping_url_env",
+            ),
+        ):
+            with self.subTest(option=option):
+                with tempfile.NamedTemporaryFile(
+                        mode="w", encoding="utf-8", suffix=".yaml"
+                ) as config_file:
+                    config_file.write(config_content)
+                    config_file.flush()
+
+                    with self.assertRaisesRegex(ValueError, option):
+                        load_config(config_file.name)
 
     def test_rejects_empty_album_list(self):
         with tempfile.NamedTemporaryFile(
@@ -460,25 +620,50 @@ class TestConfig(unittest.TestCase):
         ][:10]
         self.assertEqual(len(set(first_ten_photos)), 10)
 
-    def test_shuffle_bag_prioritizes_same_month_archives_without_repeats(self):
-        archived = MediaItem(
-            "archive", capture_date=date(2023, 11, 14))
+    def test_shuffle_bag_weights_capture_dates_without_blocking_undated(self):
+        same_month_archive = MediaItem(
+            "same-month-archive", capture_date=date(2023, 11, 14))
+        other_archive = MediaItem(
+            "other-archive", capture_date=date(2025, 10, 14))
         current = MediaItem(
             "current", capture_date=date(2026, 11, 14))
-        other_month = MediaItem(
-            "other-month", capture_date=date(2024, 10, 14))
-        bag = ShuffleBag(
-            [current, other_month, archived],
-            rng=random.Random(3),
-            priority=lambda item: (
-                item.capture_date is not None
-                and item.capture_date.month == 11
-                and item.capture_date.year < 2026
-            ),
-        )
+        undated = MediaItem("undated")
+        items = [same_month_archive, other_archive, current, undated]
+        rank_totals = {item.url: 0 for item in items}
 
-        self.assertEqual(bag.next(), archived)
-        self.assertEqual({bag.next(), bag.next()}, {current, other_month})
+        for seed in range(200):
+            bag = ShuffleBag(
+                items,
+                rng=random.Random(seed),
+                priority=lambda item: (
+                    item.capture_date is not None
+                    and item.capture_date.month == 11
+                    and item.capture_date.year < 2026
+                ),
+                weight=lambda item: (
+                    1.0 if item.capture_date is None
+                    else 1.5 if item.capture_date.year >= 2026
+                    else min(
+                        2.0 + 0.25 * (2026 - item.capture_date.year - 1),
+                        3.5,
+                    )
+                ),
+            )
+            sequence = [bag.next() for _ in items]
+            self.assertEqual(set(sequence), set(items))
+            for rank, item in enumerate(sequence):
+                rank_totals[item.url] += rank
+
+        average_ranks = {
+            url: total / 200 for url, total in rank_totals.items()
+        }
+        self.assertLess(
+            average_ranks["same-month-archive"],
+            average_ranks["other-archive"])
+        self.assertLess(
+            average_ranks["other-archive"], average_ranks["current"])
+        self.assertLess(
+            average_ranks["current"], average_ranks["undated"])
 
     def test_interleaved_bag_prioritizes_archived_photos_and_videos(self):
         archived_photo = MediaItem(
@@ -502,10 +687,12 @@ class TestConfig(unittest.TestCase):
             priority=priority,
         )
 
+        sequence = [bag.next() for _ in range(4)]
+        self.assertEqual(set(sequence), {
+            archived_photo, recent_photo, archived_video, recent_video})
         self.assertEqual(
-            [bag.next() for _ in range(4)],
-            [archived_photo, archived_video, recent_photo, recent_video],
-        )
+            [item.is_video for item in sequence],
+            [False, True, False, True])
 
     def test_interleaved_shuffle_bag_handles_single_media_type(self):
         photos = [MediaItem("p1", False), MediaItem("p2", False)]
@@ -665,6 +852,59 @@ class TestHudMediaMetadata(unittest.TestCase):
         )
 
 
+class TestDailyDisplayHistory(unittest.TestCase):
+    def test_recently_shown_items_are_deprioritized_but_never_excluded(self):
+        recent = MediaItem("recently-shown")
+        unseen = MediaItem("not-yet-shown")
+        history = DailyDisplayHistory()
+        history.mark_shown(recent)
+
+        self.assertLess(history.repeat_weight(recent), 1.0)
+        self.assertEqual(history.repeat_weight(unseen), 1.0)
+
+        bag = ShuffleBag(
+            [recent, unseen],
+            rng=random.Random(3),
+            weight=history.repeat_weight,
+        )
+        self.assertEqual(set((bag.next(), bag.next())), {recent, unseen})
+
+    def test_same_day_items_stay_deprioritized_after_many_new_items(self):
+        recent = MediaItem("shown-earlier-today")
+        history = DailyDisplayHistory()
+        history.mark_shown(recent)
+
+        for index in range(150):
+            history.mark_shown(MediaItem(f"new-item-{index}"))
+
+        self.assertEqual(history.repeat_weight(recent), 0.05)
+
+    def test_history_retains_more_than_twenty_thousand_daily_items(self):
+        first = MediaItem("first-of-twenty-thousand")
+        history = DailyDisplayHistory()
+        history.mark_shown(first)
+
+        for index in range(20_000):
+            history.mark_shown(MediaItem(f"daily-item-{index}"))
+
+        self.assertEqual(len(history._shown), 20_001)
+        self.assertEqual(history.repeat_weight(first), 0.05)
+
+    def test_history_is_bounded_and_resets_at_local_day_change(self):
+        items = [MediaItem(f"item-{index}") for index in range(3)]
+        history = DailyDisplayHistory(max_entries=2)
+        for item in items:
+            history.mark_shown(item)
+
+        self.assertEqual(len(history._shown), 2)
+        self.assertEqual(history.repeat_weight(items[0]), 1.0)
+
+        history._day = date(2000, 1, 1)
+
+        self.assertEqual(history.repeat_weight(items[2]), 1.0)
+        self.assertEqual(len(history._shown), 0)
+
+
 class TestVideoPlayer(unittest.TestCase):
     def test_mpv_command_streams_without_disk_cache(self):
         cmd = build_command("mpv", "https://example.invalid/v=m22",
@@ -707,7 +947,7 @@ class TestVideoPlayer(unittest.TestCase):
             "/tmp/mpv.sock",
             max_seconds=30, fullscreen=False, muted=False, hidden=True)
         self.assertIn("--window-minimized=yes", cmd)
-        self.assertIn("--keep-open=always", cmd)
+        self.assertIn("--keep-open=no", cmd)
         self.assertIn("--loop-playlist=inf", cmd)
         self.assertIn("--prefetch-playlist", cmd)
         self.assertIn("--osd-level=1", cmd)
@@ -826,6 +1066,37 @@ class TestVideoPlayer(unittest.TestCase):
         session.show.assert_called_once_with(muted=False)
         session.show_text.assert_called_once_with("Test HUD")
         session.close.assert_called_once_with()
+        build_command.assert_not_called()
+
+    def test_video_retries_mpv_session_before_basic_playback(self):
+        failed_session = Mock()
+        failed_session.wait_for_frame.side_effect = RuntimeError(
+            "mpv closed the IPC socket")
+        retry_session = Mock()
+
+        with (
+            patch(
+                "video_player.MpvSession",
+                side_effect=[failed_session, retry_session],
+            ) as mpv_session,
+            patch(
+                "video_player._play_with_text_hud",
+                side_effect=[False, True],
+            ) as play_with_text,
+            patch("video_player.build_command") as build_command,
+        ):
+            result = play_video(
+                "https://example.invalid/v=m22",
+                player="mpv",
+                overlay_text=Mock(return_value="Test HUD"),
+            )
+
+        self.assertTrue(result)
+        self.assertEqual(mpv_session.call_count, 2)
+        self.assertEqual(play_with_text.call_count, 2)
+        retry_session.wait_for_frame.assert_called_once()
+        failed_session.close.assert_called_once_with()
+        retry_session.close.assert_called_once_with()
         build_command.assert_not_called()
 
     def test_video_hud_text_fallback_is_localized(self):
