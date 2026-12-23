@@ -1,33 +1,35 @@
-# Substitua pelo link do seu álbum do Google Photos.
+# Links dos álbuns do Google Photos; todos entram na mesma rotação.
 albums:
-  - https://photos.app.goo.gl/SEU_ALBUM # Adicione outros links como novos itens nesta lista.
+  - https://photos.app.goo.gl/SEU_ALBUM # Adicione outros links como novos itens desta lista.
 
 settings:
-  image_interval_seconds: 10 # Tempo em segundos que cada foto fica na tela.
-  lat: 51.5072 # Latitude usada para consultar a previsão do tempo.
-  lon: -0.1276 # Longitude usada para consultar a previsão do tempo.
-  city: London # Nome da cidade exibido no HUD.
-  refresh_minutes: 30 # Intervalo, em minutos, para atualizar os álbuns e o clima.
-  windowed: true # true abre em janela; false usa tela cheia.
+  image_interval_seconds: 10 # Tempo em segundos que cada foto fica na tela (número > 0).
+  lat: 51.5072 # Latitude usada na previsão do tempo (ex.: -25.4284).
+  lon: -0.1276 # Longitude usada na previsão do tempo (ex.: -49.2733).
+  city: London # Nome da cidade exibido no HUD (texto livre).
+  refresh_minutes: 30 # Intervalo em minutos para atualizar os álbuns e o clima (inteiro).
+  windowed: true # Modo de janela: true = janela 1280x720; false = tela cheia nativa.
   mode: all # Conteúdo: all = fotos e vídeos; photos = só fotos; videos = só vídeos.
+  photos_per_video: 0 # No modo all: fotos aleatórias antes de cada vídeo aleatório (ex.: 6 = 6 fotos e 1 vídeo). Use 0, deixe vazio ou omita para embaralhar tudo sem regra fixa.
   orientation: both # Orientação: both = todas; landscape = largura maior; portrait = altura maior (quadradas só em both).
-  video_max_seconds: 60 # Limite máximo de reprodução de cada vídeo, em segundos.
-  video_quality: m18 # Qualidade do vídeo: m18, m22 ou dv.
-  video_muted: true # true silencia vídeos; false reproduz com áudio.
-  portrait_video_zoom: 0.35 # Zoom adicional em vídeos verticais: 0 a 2; 0 mostra o quadro inteiro.
+  photo_quality: medium # Qualidade das fotos: low = 50% da tela (mais rápido); medium = 75% da tela (equilíbrio); high = 100% da tela (mais nítido).
+  video_max_seconds: 60 # Limite máximo de reprodução de cada vídeo, em segundos (número > 0).
+  video_quality: m18 # Qualidade do vídeo: m18 = ~360p (mais leve); m22 = ~720p (equilíbrio); dv = qualidade cheia (mais pesado).
+  video_muted: true # Áudio dos vídeos: true = sem som; false = com áudio.
+  portrait_video_zoom: 0.35 # Zoom adicional em vídeos verticais: 0 a 2 (0 = quadro inteiro sem corte).
 
 hud:
-  footer_opacity: 20 # Transparência da faixa inferior: 0 invisível, 255 opaca.
-  footer_top_ratio: 0.75 # Altura inicial da faixa como proporção da tela; permitido de 0.5 a 0.9.
-  margin_ratio: 0.025 # Margem relativa ao menor lado da tela; permitido de 0.005 a 0.1.
-  font_scale: 1.0 # Escala geral das fontes do HUD; permitido de 0.5 a 2.
-  forecast_font_scale: 1.3 # Escala específica das fontes da previsão; permitido de 0.8 a 2.5.
-  forecast_text_row_gap_ratio: 0.10 # Espaço entre chuva e temperaturas, relativo à faixa; permitido de 0.08 a 0.18.
+  footer_opacity: 20 # Transparência da faixa inferior: 0 (invisível) a 255 (opaca).
+  footer_top_ratio: 0.75 # Altura inicial da faixa como proporção da tela: 0.5 a 0.9.
+  margin_ratio: 0.025 # Margem relativa ao menor lado da tela: 0.005 a 0.1.
+  font_scale: 1.0 # Escala geral das fontes do HUD: 0.5 a 2.
+  forecast_font_scale: 1.3 # Escala específica das fontes da previsão: 0.8 a 2.5.
+  forecast_text_row_gap_ratio: 0.10 # Espaço entre chuva e temperaturas, relativo à faixa: 0.08 a 0.18.
   font_family: ubuntu # Fonte do HUD: ubuntu, noto-sans, noto-sans-display ou dejavu-sans.
-  forecast_days: 5 # Quantidade de dias exibidos na previsão; permitido de 1 a 7.
-  show_seconds: true # Exibe os segundos junto ao relógio.
-  show_wind: true # Exibe velocidade e direção do vento.
-  show_sunrise: true # Exibe o horário do nascer do sol.
-  show_current_temperature: true # Exibe a temperatura atual.
-  show_credits: true # Exibe os créditos no canto inferior direito.
-  credits_name: Photo Video Digital Pi Show # Nome mostrado nos créditos; o ano do copyright é automático.
+  forecast_days: 5 # Quantidade de dias exibidos na previsão: 1 a 7.
+  show_seconds: true # Segundos no relógio: true = exibe; false = oculta.
+  show_wind: true # Velocidade e direção do vento: true = exibe; false = oculta.
+  show_sunrise: true # Horário do nascer do sol: true = exibe; false = oculta.
+  show_current_temperature: true # Temperatura atual: true = exibe; false = oculta.
+  show_credits: true # Créditos no canto inferior direito: true = exibe; false = oculta.
+  credits_name: Photo Video Digital Pi Show # Nome mostrado nos créditos (texto não vazio; o ano do copyright é automático).

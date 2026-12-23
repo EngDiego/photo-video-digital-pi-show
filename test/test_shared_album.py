@@ -11,8 +11,9 @@ from image_slideshow.shared_album import (
     extract_title, select_items, video_url,
 )
 from image_slideshow.slideshow_pi import (
-    AlbumCollection, WEATHER_EMOJI, Weather, _portrait_zoom, _video_hud_text,
-    load_config, wind_direction,
+    AlbumCollection, InterleavedShuffleBag, WEATHER_EMOJI, Weather,
+    _portrait_zoom, _video_hud_text, compose_frame, load_config,
+    photo_fetch_size, wind_direction,
 )
 from image_slideshow.video_player import (
     MpvSession, build_command, build_playlist_command, play_seconds,
@@ -303,6 +304,89 @@ class TestConfig(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "portrait_video_zoom"):
                 load_config(config_file.name)
+
+    def test_rejects_invalid_photos_per_video(self):
+        config_content = (
+            "albums:\n"
+            "  - https://photos.app.goo.gl/one\n"
+            "settings:\n"
+            "  photos_per_video: -1\n"
+        )
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".yaml") as config_file:
+            config_file.write(config_content)
+            config_file.flush()
+
+            with self.assertRaisesRegex(ValueError, "photos_per_video"):
+                load_config(config_file.name)
+
+    def test_allows_empty_photos_per_video(self):
+        config_content = (
+            "albums:\n"
+            "  - https://photos.app.goo.gl/one\n"
+            "settings:\n"
+            "  photos_per_video:\n"
+        )
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".yaml") as config_file:
+            config_file.write(config_content)
+            config_file.flush()
+
+            _, settings, _ = load_config(config_file.name)
+            self.assertIsNone(settings["photos_per_video"])
+
+    def test_rejects_invalid_photo_quality(self):
+        config_content = (
+            "albums:\n"
+            "  - https://photos.app.goo.gl/one\n"
+            "settings:\n"
+            "  photo_quality: ultra\n"
+        )
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".yaml") as config_file:
+            config_file.write(config_content)
+            config_file.flush()
+
+            with self.assertRaisesRegex(ValueError, "photo_quality"):
+                load_config(config_file.name)
+
+    def test_photo_fetch_size_scales_with_quality(self):
+        self.assertEqual(photo_fetch_size((1366, 768), "low"), (683, 384))
+        self.assertEqual(photo_fetch_size((1366, 768), "medium"), (1024, 576))
+        self.assertEqual(photo_fetch_size((1366, 768), "high"), (1366, 768))
+
+    def test_compose_frame_portrait_matches_screen_size(self):
+        from PIL import Image
+        portrait = Image.new("RGB", (400, 800), (100, 150, 200))
+        frame = compose_frame(portrait, (1366, 768))
+        self.assertEqual(frame.size, (1366, 768))
+
+    def test_interleaved_shuffle_bag_rotates_six_photos_per_video(self):
+        photos = [MediaItem(f"p{i}", False) for i in range(10)]
+        videos = [MediaItem(f"v{i}", True) for i in range(3)]
+        bag = InterleavedShuffleBag(photos, videos, photos_per_video=6)
+
+        sequence = [bag.next() for _ in range(14)]
+        self.assertEqual(
+            [item.is_video for item in sequence],
+            [False, False, False, False, False, False, True,
+             False, False, False, False, False, False, True],
+        )
+        first_videos = [item.url for item in sequence if item.is_video]
+        self.assertEqual(len(set(first_videos)), 2)
+        first_ten_photos = [
+            item.url for item in sequence if not item.is_video
+        ][:10]
+        self.assertEqual(len(set(first_ten_photos)), 10)
+
+    def test_interleaved_shuffle_bag_handles_single_media_type(self):
+        photos = [MediaItem("p1", False), MediaItem("p2", False)]
+        only_photos = InterleavedShuffleBag(photos, [], photos_per_video=6)
+        self.assertTrue(all(not only_photos.next().is_video for _ in range(4)))
+
+        videos = [MediaItem("v1", True), MediaItem("v2", True)]
+        only_videos = InterleavedShuffleBag([], videos, photos_per_video=6)
+        self.assertTrue(all(only_videos.next().is_video for _ in range(4)))
 
     def test_portrait_zoom_only_applies_to_vertical_media(self):
         portrait = MediaItem("portrait", True, width=1080, height=1920)
