@@ -316,6 +316,42 @@ def _render_video_hud(hud: Hud, weather: Weather) -> tuple[bytes, int, int]:
     return bgra.tobytes(), hud.sw, hud.sh
 
 
+def _video_hud_text(hud: Hud, weather: Weather) -> str:
+    """Build a compact text HUD for mpv outputs without bitmap overlays."""
+    now = datetime.now()
+    lines = [
+        now.strftime("%H:%M"),
+        f"{WEEKDAYS_PT[now.weekday()].capitalize()}, "
+        f"{now.day} de {MONTHS_PT[now.month - 1]} de {now.year}",
+    ]
+    current = [hud.city]
+    if (weather.temperature is not None
+            and hud.options["show_current_temperature"]):
+        current.append(f"{weather.temperature:.0f}°")
+    if weather.code is not None:
+        current.append(WEATHER_PT.get(weather.code, ("", ""))[0])
+    if hud.options["show_wind"] and weather.wind_speed is not None:
+        current.append(
+            f"vento {weather.wind_speed:.0f} m/s "
+            f"{wind_direction(weather.wind_direction_degrees)}")
+    if (hud.options["show_sunrise"] and weather.forecast
+            and weather.forecast[0].sunrise):
+        current.append(f"nascer do sol {weather.forecast[0].sunrise}")
+    lines.append(" · ".join(current))
+
+    forecast = []
+    for day in weather.forecast[:hud.options["forecast_days"]]:
+        label = ("Hoje" if day.date == now.date()
+                 else WEEKDAYS_SHORT_PT[day.date.weekday()])
+        rain = (f"{day.precipitation_probability}%"
+                if day.precipitation_probability is not None else "--")
+        forecast.append(
+            f"{label} {day.high:.0f}°/{day.low:.0f}° · {rain}")
+    if forecast:
+        lines.append("   ".join(forecast))
+    return "\n".join(lines)
+
+
 def _pygame_window_id() -> int | None:
     window_id = pygame.display.get_wm_info().get("window")
     return window_id if isinstance(window_id, int) else None
@@ -379,6 +415,8 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
                 fullscreen=fullscreen,
                 muted=muted,
                 player="mpv",
+                overlay_image=lambda: _render_video_hud(hud, weather),
+                overlay_text=lambda: _video_hud_text(hud, weather),
                 window_id=window_id,
                 video_zoom=_portrait_zoom(
                     item, portrait_video_zoom),
@@ -389,6 +427,8 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
     known_urls = {item.url for item in items}
     last_refresh = time.monotonic()
     last_osd = 0.0
+    bitmap_overlay = True
+    text_overlay = True
     last_zoom_check = 0.0
     last_playlist_position = 0
     try:
@@ -421,16 +461,27 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
                         zoom_update_failed = True
                 last_zoom_check = now + (1 if zoom_update_failed else 0)
             if now - last_osd >= 1:
-                position = (playlist_position + 1
-                            if isinstance(playlist_position, int) else 1)
                 try:
-                    bgra, width, height = _render_video_hud(hud, weather)
-                    session.update_overlay(bgra, width, height)
+                    if bitmap_overlay:
+                        bgra, width, height = _render_video_hud(hud, weather)
+                        session.update_overlay(bgra, width, height)
+                    elif text_overlay:
+                        session.show_text(_video_hud_text(hud, weather))
                 except (RuntimeError, TimeoutError, OSError) as exc:
-                    print(f"Camada gráfica do HUD indisponível: {exc}")
-                    last_osd = now
-                else:
-                    last_osd = now
+                    if bitmap_overlay:
+                        print(
+                            "Camada gráfica do HUD indisponível; "
+                            f"usando texto do mpv: {exc}")
+                        bitmap_overlay = False
+                        try:
+                            session.show_text(_video_hud_text(hud, weather))
+                        except (RuntimeError, TimeoutError, OSError) as osd_exc:
+                            print(f"HUD textual do mpv indisponível: {osd_exc}")
+                            text_overlay = False
+                    else:
+                        print(f"HUD textual do mpv indisponível: {exc}")
+                        text_overlay = False
+                last_osd = now
             if now - last_refresh >= refresh_seconds:
                 try:
                     refreshed = select_items(
@@ -1128,6 +1179,9 @@ def main() -> int:
                     player=player,
                     overlay_image=(
                         lambda: _render_video_hud(hud, weather)
+                    ) if player == "mpv" else None,
+                    overlay_text=(
+                        lambda: _video_hud_text(hud, weather)
                     ) if player == "mpv" else None,
                     window_id=(
                         _pygame_window_id() if player == "mpv" else None

@@ -45,7 +45,9 @@ Google uma versão no tamanho da tela (`=w1920-h1080`).
   mpv, o mesmo HUD gráfico do pygame é enviado como uma camada
   transparente sobre o vídeo; a imagem temporária dessa camada fica em
   memória compartilhada. Quando disponível, o mpv renderiza dentro da
-  janela do pygame para manter vídeo e fotos na mesma tela.
+  janela do pygame para manter vídeo e fotos na mesma tela. Em saídas
+  Wayland que não aceitam essa camada bitmap, o programa exibe um HUD
+  textual pelo OSD do mpv.
   Vídeo mais longo que o teto
   (`--video-max-seconds`, padrão 60) é cortado nesse ponto. Se
   mpv/ffplay não estiver instalado, os vídeos são pulados com um
@@ -53,7 +55,8 @@ Google uma versão no tamanho da tela (`=w1920-h1080`).
   os vídeos são tocados numa única playlist do player, que permanece
   aberto durante as trocas; vídeos novos detectados na atualização do
   álbum são adicionados à playlist, e o mpv pré-carrega o próximo item
-  para reduzir a pausa entre vídeos. Com ffplay, a troca continua
+  para reduzir a pausa entre vídeos, mantendo o último quadro visível
+  enquanto o próximo vídeo carrega. Com ffplay, a troca continua
   sequencial.
 - `src/image_slideshow/slideshow_pi.py` exibe em tela cheia com pygame,
   em ordem aleatória
@@ -108,8 +111,16 @@ Google uma versão no tamanho da tela (`=w1920-h1080`).
    do seu álbum. Se quiser, ajuste também a cidade, latitude e longitude.
    Salve com `Ctrl+O`, pressione Enter e saia com `Ctrl+X`.
 
-5. Execute o script para instalar as dependências e configurar a
-   inicialização automática:
+5. No Raspberry Pi OS de 32 bits, instale as bibliotecas necessárias
+   para compilar o pygame (não há wheel pré-compilada para esta
+   arquitetura):
+
+   ```bash
+   sudo apt install build-essential python3-dev pkg-config libsdl2-dev libsdl2-image-dev libsdl2-mixer-dev libsdl2-ttf-dev libfreetype6-dev libportmidi-dev
+   ```
+
+   Em seguida, execute o script para instalar as dependências Python e
+   configurar a inicialização automática:
 
    ```bash
    chmod +x setup_autostart.sh
@@ -118,10 +129,11 @@ Google uma versão no tamanho da tela (`=w1920-h1080`).
 
    O script sincroniza as dependências com o `uv` (usando Python
    3.11–3.13 quando disponível) e configura o programa para abrir em
-   tela cheia ao iniciar a sessão gráfica. Reinicie o Raspberry Pi;
-   depois disso, o slideshow inicia automaticamente quando o sistema
-   ligar. Para reprodução de vídeos, instale também `mpv` com
-   `sudo apt install mpv`.
+   tela cheia ao iniciar a sessão gráfica. Em Raspberry Pi OS de 32
+   bits, ele avisa se as bibliotecas de desenvolvimento acima estiverem
+   faltando. Reinicie o Raspberry Pi; depois disso, o slideshow inicia
+   automaticamente quando o sistema ligar. Para reprodução de vídeos,
+   instale também `mpv` com `sudo apt install mpv`.
 
    Os logs da inicialização ficam em
    `~/.local/state/image-slideshow/autostart.log`. Para desativar a
@@ -130,13 +142,39 @@ Google uma versão no tamanho da tela (`=w1920-h1080`).
 ### Execução manual
 
 Com [uv](https://docs.astral.sh/uv/), que cria o ambiente e instala as
-dependências sozinho na primeira vez. Os álbuns e as opções padrão ficam
-em `config.yaml`, então basta executar:
+dependências sozinho na primeira vez, execute em um terminal da sessão
+gráfica do Raspberry Pi:
 
 ```bash
 cd photo-video-digital-pi-show
-uv run python3 main.py
+uv run python3 main.py --fullscreen
 ```
+
+Para iniciar pelo SSH e exibir no monitor do Pi, o desktop precisa estar
+aberto e o comando deve usar a mesma conta da sessão gráfica. Este
+comando foi confirmado no Raspberry Pi OS com Wayland (labwc):
+
+```bash
+cd ~/photo-video-digital-pi-show
+XDG_RUNTIME_DIR="/run/user/$(id -u)" WAYLAND_DISPLAY=wayland-0 \
+  uv run python3 main.py --fullscreen
+```
+
+Se a sessão gráfica usar X11, use:
+
+```bash
+cd ~/photo-video-digital-pi-show
+DISPLAY=:0 XAUTHORITY="$HOME/.Xauthority" \
+  uv run python3 main.py --fullscreen
+```
+
+Para interromper, pressione `Ctrl+C` no terminal SSH. Se a janela não
+abrir, confirme que o desktop está iniciado no Pi e identifique o tipo
+da sessão com `loginctl list-sessions` e
+`loginctl show-session ID -p Type -p State -p Name` (substitua `ID` pelo
+identificador da sessão gráfica). O processo iniciado pelo SSH permanece
+vinculado ao terminal; use `tmux` ou a inicialização automática para
+mantê-lo ativo após desconectar.
 
 O arquivo aceita vários links em `albums`; seus itens entram na mesma
 rotação aleatória. As opções ficam em `settings`:

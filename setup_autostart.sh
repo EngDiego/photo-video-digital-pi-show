@@ -79,6 +79,16 @@ if ! command -v mpv >/dev/null 2>&1 && ! command -v ffplay >/dev/null 2>&1; then
   echo "Para habilitar vídeos: sudo apt install mpv"
 fi
 
+if [[ "$(uname -m)" =~ ^arm(v6|v7)l$ ]] &&
+  { ! command -v sdl2-config >/dev/null 2>&1 ||
+    ! command -v pkg-config >/dev/null 2>&1 ||
+    ! pkg-config --exists sdl2 freetype2; }; then
+  echo "Erro: faltam dependências de desenvolvimento para compilar pygame neste Raspberry Pi." >&2
+  echo "Instale-as e execute este script novamente:" >&2
+  echo "  sudo apt install build-essential python3-dev pkg-config libsdl2-dev libsdl2-image-dev libsdl2-mixer-dev libsdl2-ttf-dev libfreetype6-dev libportmidi-dev" >&2
+  exit 1
+fi
+
 echo "Sincronizando dependências em: $SCRIPT_DIR"
 if "$UV_BIN" python find ">=3.11,<3.14" >/dev/null 2>&1; then
   (cd "$SCRIPT_DIR" && "$UV_BIN" sync --python ">=3.11,<3.14")
