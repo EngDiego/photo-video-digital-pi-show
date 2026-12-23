@@ -1,8 +1,4 @@
 
 .env
-!.env.example
-/config.yaml
-!/config.example.yaml
-/config.local.yaml
 /src/__pycache__
 /test/__pycache__
