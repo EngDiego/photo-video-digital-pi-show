@@ -1,0 +1,476 @@
+"""Unit tests for the shared-album parser. No network access."""
+
+import unittest
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from image_slideshow.shared_album import (
+    MediaItem, base_id, display_url, extract_media_items, extract_photo_urls,
+    extract_title, select_items, video_url,
+)
+from image_slideshow.slideshow_pi import (
+    AlbumCollection, WEATHER_EMOJI, Weather, _portrait_zoom, load_config,
+    wind_direction,
+)
+from image_slideshow.video_player import (
+    MpvSession, build_command, build_playlist_command, play_seconds,
+)
+
+SYNTHETIC_HTML = """
+<html><head><title>Gatinhos - Google Photos</title>
+<meta property="og:title" content="Gatinhos">
+</head><body>
+<script>
+var data = [
+ "https://lh3.googleusercontent.com/pw/AP1GczAAA111=w1920-h1080-no",
+ "https:\\/\\/lh3.googleusercontent.com\\/pw\\/AP1GczBBB222=w800-h600",
+ "https://lh3.googleusercontent.com/pw/AP1GczAAA111=w400-h300",
+ "https://lh3.googleusercontent.com/a/ACg8ocAvatarDoDono=s64-c",
+ "https://lh3.googleusercontent.com/a-/ALV-UjOutroAvatar=s32",
+ "https://lh3.googleusercontent.com/ogw/AF2bZyiPerfil=s64",
+ "https://lh3.googleusercontent.com/pw/AP1GczCCC333\\u003dw1024-h768"
+];
+</script>
+<img src="https://lh3.googleusercontent.com/pw/AP1GczDDD444">
+</body></html>
+"""
+
+
+class TestExtractPhotoUrls(unittest.TestCase):
+    def test_extracts_photos_and_deduplicates_by_base_id(self):
+        urls = extract_photo_urls(SYNTHETIC_HTML)
+        self.assertEqual(len(urls), 4)
+        self.assertIn("https://lh3.googleusercontent.com/pw/AP1GczAAA111", urls)
+        self.assertIn("https://lh3.googleusercontent.com/pw/AP1GczBBB222", urls)
+        self.assertIn("https://lh3.googleusercontent.com/pw/AP1GczCCC333", urls)
+        self.assertIn("https://lh3.googleusercontent.com/pw/AP1GczDDD444", urls)
+
+    def test_filters_avatars_and_profile_images(self):
+        urls = extract_photo_urls(SYNTHETIC_HTML)
+        for url in urls:
+            self.assertNotIn("/a/", url)
+            self.assertNotIn("/a-/", url)
+            self.assertNotIn("ogw", url)
+
+    def test_empty_page_returns_empty_list(self):
+        self.assertEqual(extract_photo_urls("<html></html>"), [])
+
+
+class TestUrls(unittest.TestCase):
+    def test_base_id_strips_size_suffix(self):
+        self.assertEqual(
+            base_id("https://lh3.googleusercontent.com/pw/ABC=w1920-h1080-no"),
+            "https://lh3.googleusercontent.com/pw/ABC",
+        )
+
+    def test_display_url_sets_requested_size(self):
+        self.assertEqual(
+            display_url("https://lh3.googleusercontent.com/pw/ABC=w400", 1920, 1080),
+            "https://lh3.googleusercontent.com/pw/ABC=w1920-h1080",
+        )
+
+
+class TestTitle(unittest.TestCase):
+    def test_prefers_og_title(self):
+        self.assertEqual(extract_title(SYNTHETIC_HTML), "Gatinhos")
+
+    def test_falls_back_to_title_tag_without_suffix(self):
+        html = "<title>Familia 2026 - Google Photos</title>"
+        self.assertEqual(extract_title(html), "Familia 2026")
+
+    def test_default_when_missing(self):
+        self.assertEqual(extract_title("<html></html>"), "Google Photos")
+
+
+
+# Structured 'ds:1' chunk as on the current album page: item[1] is
+# [lh3_url, width, height, ...] and video items carry the metadata
+# key '76647426' = [duration_ms, null, width, height, ...] in item[9].
+DS1_HTML = """
+<html><head><title>Familia - Google Photos</title></head><body>
+<script>AF_initDataCallback({key: 'ds:1', hash: '2', data:[null,[
+["AF1QipFoto1",["https://lh3.googleusercontent.com/pw/AP1GczFOTO1",3060,4080,null,null,null,null,null,[null,null,1],[8221548]],1700000000000,"hash1",-10800000,1700000001000,["AF1QipDono"],[[2],[8]],2,{"15":289830,"101428965":[0,"abc"]}],
+["AF1QipVideo1",["https://lh3.googleusercontent.com/pw/AP1GczVIDEO1",1920,1080,null,null,null,null,null,[null,null,1]],1700000100000,"hash2",-10800000,1700000101000,["AF1QipDono"],[[2],[8]],2,{"15":272764,"76647426":[30595,null,1920,1080,null,4,134,null,[[1,null,1920,1080]],0,null,null,null,["https://lh3.googleusercontent.com/pw/AP1GczVIDEO1"]]}],
+["AF1QipVideo2",["https://lh3.googleusercontent.com/pw/AP1GczVIDEO2",1080,1920,null,null,null,null,null,[null,null,1]],1700000200000,"hash3",-10800000,1700000201000,["AF1QipDono"],[[2],[8]],2,{"76647426":[7989,null,1080,1920]}],
+["AF1QipAvatar",["https://lh3.googleusercontent.com/a/ACg8ocAvatar=s64",64,64],1700000300000,"hash4",0,1700000301000,[],[],2,{}]
+],null,null,null,null], sideChannel: {}});</script>
+</body></html>
+"""
+
+
+class TestExtractMediaItems(unittest.TestCase):
+    def test_classifies_videos_with_duration(self):
+        items = extract_media_items(DS1_HTML)
+        self.assertEqual(len(items), 3)  # avatar filtered out
+        videos = [i for i in items if i.is_video]
+        photos = [i for i in items if not i.is_video]
+        self.assertEqual(len(videos), 2)
+        self.assertEqual(len(photos), 1)
+        self.assertAlmostEqual(videos[0].duration_seconds, 30.595)
+        self.assertEqual((videos[0].width, videos[0].height), (1920, 1080))
+        self.assertIsNone(photos[0].duration_seconds)
+
+    def test_fallback_without_ds1_treats_everything_as_photo(self):
+        items = extract_media_items(SYNTHETIC_HTML)
+        self.assertEqual(len(items), 4)
+        self.assertTrue(all(not i.is_video for i in items))
+
+    def test_select_items_modes(self):
+        items = extract_media_items(DS1_HTML)
+        self.assertEqual(len(select_items(items, "all")), 3)
+        self.assertEqual(len(select_items(items, "photos")), 1)
+        self.assertEqual(len(select_items(items, "videos")), 2)
+        self.assertEqual(
+            [item.url for item in select_items(items, "all", "landscape")],
+            ["https://lh3.googleusercontent.com/pw/AP1GczVIDEO1"],
+        )
+        self.assertEqual(
+            [item.url for item in select_items(items, "all", "portrait")],
+            [
+                "https://lh3.googleusercontent.com/pw/AP1GczFOTO1",
+                "https://lh3.googleusercontent.com/pw/AP1GczVIDEO2",
+            ],
+        )
+
+    def test_orientation_filter_keeps_items_without_dimensions(self):
+        unknown = MediaItem("unknown-orientation")
+        self.assertEqual(
+            select_items([unknown], "all", "landscape"), [unknown])
+        self.assertEqual(
+            select_items([unknown], "all", "portrait"), [unknown])
+        square = MediaItem("square", width=100, height=100)
+        self.assertEqual(select_items([square], "all", "landscape"), [])
+        self.assertEqual(select_items([square], "all", "portrait"), [])
+        self.assertEqual(select_items([square], "all", "both"), [square])
+
+
+class TestVideoUrl(unittest.TestCase):
+    def test_streaming_qualities(self):
+        base = "https://lh3.googleusercontent.com/pw/ABC=w1920-h1080"
+        self.assertTrue(video_url(base).endswith("=m22"))
+        self.assertTrue(video_url(base, "m18").endswith("=m18"))
+        self.assertTrue(video_url(base, "dv").endswith("=dv"))
+        with self.assertRaises(ValueError):
+            video_url(base, "4k")
+
+
+class TestConfig(unittest.TestCase):
+    def test_loads_album_urls_and_settings(self):
+        config_content = (
+            "albums:\n"
+            "  - https://photos.app.goo.gl/one\n"
+            "  - https://photos.app.goo.gl/two\n"
+            "settings:\n"
+            "  mode: videos\n"
+            "  image_interval_seconds: 15\n"
+            "  video_max_seconds: 45\n"
+            "  portrait_video_zoom: 0.4\n"
+            "  video_quality: m18\n"
+            "  video_muted: true\n"
+            "  windowed: true\n"
+            "  orientation: portrait\n"
+            "hud:\n"
+            "  footer_opacity: 40\n"
+            "  forecast_days: 3\n"
+            "  forecast_font_scale: 1.5\n"
+            "  forecast_text_row_gap_ratio: 0.1\n"
+            "  show_seconds: false\n"
+            "  font_family: noto-sans\n"
+            "  credits_name: Photo Video Digital Pi Show\n"
+        )
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".yaml") as config_file:
+            config_file.write(config_content)
+            config_file.flush()
+
+            urls, settings, hud = load_config(config_file.name)
+
+        self.assertEqual(len(urls), 2)
+        self.assertEqual(settings["mode"], "videos")
+        self.assertEqual(settings["image_interval_seconds"], 15)
+        self.assertEqual(settings["video_max_seconds"], 45)
+        self.assertEqual(settings["portrait_video_zoom"], 0.4)
+        self.assertEqual(settings["video_quality"], "m18")
+        self.assertTrue(settings["video_muted"])
+        self.assertTrue(settings["windowed"])
+        self.assertEqual(settings["orientation"], "portrait")
+        self.assertEqual(hud["footer_opacity"], 40)
+        self.assertEqual(hud["forecast_days"], 3)
+        self.assertEqual(hud["forecast_font_scale"], 1.5)
+        self.assertEqual(hud["forecast_text_row_gap_ratio"], 0.1)
+        self.assertFalse(hud["show_seconds"])
+        self.assertEqual(hud["font_family"], "noto-sans")
+        self.assertEqual(hud["credits_name"], "Photo Video Digital Pi Show")
+
+    def test_rejects_empty_album_list(self):
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".yaml") as config_file:
+            config_file.write("albums: []\n")
+            config_file.flush()
+
+            with self.assertRaisesRegex(ValueError, "albums"):
+                load_config(config_file.name)
+
+    def test_rejects_invalid_orientation(self):
+        config_content = (
+            "albums:\n"
+            "  - https://photos.app.goo.gl/one\n"
+            "settings:\n"
+            "  orientation: square\n"
+        )
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".yaml") as config_file:
+            config_file.write(config_content)
+            config_file.flush()
+
+            with self.assertRaisesRegex(ValueError, "settings.orientation"):
+                load_config(config_file.name)
+
+    def test_rejects_invalid_hud_footer_opacity(self):
+        config_content = (
+            "albums:\n"
+            "  - https://photos.app.goo.gl/one\n"
+            "hud:\n"
+            "  footer_opacity: 300\n"
+        )
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".yaml") as config_file:
+            config_file.write(config_content)
+            config_file.flush()
+
+            with self.assertRaisesRegex(ValueError, "footer_opacity"):
+                load_config(config_file.name)
+
+    def test_rejects_invalid_forecast_font_scale(self):
+        config_content = (
+            "albums:\n"
+            "  - https://photos.app.goo.gl/one\n"
+            "hud:\n"
+            "  forecast_font_scale: 3\n"
+        )
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".yaml") as config_file:
+            config_file.write(config_content)
+            config_file.flush()
+
+            with self.assertRaisesRegex(ValueError, "forecast_font_scale"):
+                load_config(config_file.name)
+
+    def test_rejects_invalid_forecast_text_row_gap_ratio(self):
+        config_content = (
+            "albums:\n"
+            "  - https://photos.app.goo.gl/one\n"
+            "hud:\n"
+            "  forecast_text_row_gap_ratio: 0.2\n"
+        )
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".yaml") as config_file:
+            config_file.write(config_content)
+            config_file.flush()
+
+            with self.assertRaisesRegex(
+                    ValueError, "forecast_text_row_gap_ratio"):
+                load_config(config_file.name)
+
+    def test_rejects_empty_credit_name(self):
+        config_content = (
+            "albums:\n"
+            "  - https://photos.app.goo.gl/one\n"
+            "hud:\n"
+            "  credits_name: '  '\n"
+        )
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".yaml") as config_file:
+            config_file.write(config_content)
+            config_file.flush()
+
+            with self.assertRaisesRegex(ValueError, "credits_name"):
+                load_config(config_file.name)
+
+    def test_rejects_invalid_portrait_video_zoom(self):
+        config_content = (
+            "albums:\n"
+            "  - https://photos.app.goo.gl/one\n"
+            "settings:\n"
+            "  portrait_video_zoom: 2.1\n"
+        )
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".yaml") as config_file:
+            config_file.write(config_content)
+            config_file.flush()
+
+            with self.assertRaisesRegex(ValueError, "portrait_video_zoom"):
+                load_config(config_file.name)
+
+    def test_portrait_zoom_only_applies_to_vertical_media(self):
+        portrait = MediaItem("portrait", True, width=1080, height=1920)
+        landscape = MediaItem("landscape", True, width=1920, height=1080)
+        missing_dimensions = MediaItem("unknown", True)
+
+        self.assertEqual(_portrait_zoom(portrait, 0.35), 0.35)
+        self.assertEqual(_portrait_zoom(landscape, 0.35), 0)
+        self.assertEqual(_portrait_zoom(missing_dimensions, 0.35), 0)
+
+    def test_album_collection_combines_and_deduplicates_items(self):
+        first_item = MediaItem("https://example.invalid/photo-one")
+        duplicate_item = MediaItem("https://example.invalid/photo-one")
+        second_item = MediaItem("https://example.invalid/photo-two")
+        collection = AlbumCollection.__new__(AlbumCollection)
+        collection.albums = [
+            SimpleNamespace(
+                title="Primeiro álbum",
+                refresh=lambda force=False: [first_item]),
+            SimpleNamespace(
+                title="Segundo álbum",
+                refresh=lambda force=False: [duplicate_item, second_item]),
+        ]
+
+        items = collection.refresh(force=True)
+
+        self.assertEqual(items, [first_item, second_item])
+        self.assertEqual(collection.title, "2 álbuns")
+
+
+class TestWeather(unittest.TestCase):
+    def test_refresh_loads_current_conditions_and_five_day_forecast(self):
+        response = Mock()
+        response.json.return_value = {
+            "current": {
+                "temperature_2m": 30.5,
+                "weather_code": 2,
+                "wind_speed_10m": 6.2,
+                "wind_direction_10m": 315,
+            },
+            "daily": {
+                "time": ["2026-12-22", "2026-12-23"],
+                "weather_code": [61, 0],
+                "temperature_2m_max": [31, 35],
+                "temperature_2m_min": [20, 22],
+                "precipitation_probability_max": [100, 0],
+                "sunrise": ["2026-12-22T05:23", "2026-12-23T05:24"],
+            },
+        }
+        weather = Weather(-25.4, -49.2)
+        with patch(
+                "image_slideshow.slideshow_pi.requests.get",
+                return_value=response) as get:
+            weather.refresh()
+
+        self.assertEqual(weather.temperature, 30.5)
+        self.assertEqual(weather.wind_speed, 6.2)
+        self.assertEqual(len(weather.forecast), 2)
+        self.assertEqual(weather.forecast[0].sunrise, "05:23")
+        self.assertEqual(weather.forecast[0].precipitation_probability, 100)
+        self.assertEqual(get.call_args.kwargs["params"]["forecast_days"], 5)
+
+    def test_system_emoji_mapping_and_compass_direction(self):
+        self.assertEqual(WEATHER_EMOJI[0], "☀️")
+        self.assertEqual(WEATHER_EMOJI[61], "🌧️")
+        self.assertEqual(wind_direction(315), "NO")
+        self.assertEqual(wind_direction(None), "--")
+
+
+class TestVideoPlayer(unittest.TestCase):
+    def test_mpv_command_streams_without_disk_cache(self):
+        cmd = build_command("mpv", "https://example.invalid/v=m22",
+                            max_seconds=60, fullscreen=True)
+        self.assertEqual(cmd[0], "mpv")
+        self.assertIn("--fullscreen", cmd)
+        self.assertIn("--cache=yes", cmd)
+        self.assertNotIn("--cache-on-disk=yes", cmd)
+        self.assertTrue(any(c.startswith("--demuxer-max-bytes=")
+                            for c in cmd))
+        self.assertIn("--length=60", cmd)
+        self.assertEqual(cmd[-1], "https://example.invalid/v=m22")
+
+    def test_mpv_zoom_is_configurable_for_portrait_video(self):
+        cmd = build_command(
+            "mpv", "https://example.invalid/v=m22",
+            max_seconds=60, fullscreen=True, video_zoom=0.35)
+        self.assertIn("--video-zoom=0.35", cmd)
+
+    def test_mpv_can_render_into_existing_window(self):
+        cmd = build_command(
+            "mpv", "https://example.invalid/v=m22",
+            max_seconds=60, fullscreen=True, window_id=12345)
+        self.assertIn("--wid=12345", cmd)
+        self.assertNotIn("--fullscreen", cmd)
+
+    def test_ffplay_fallback_command(self):
+        cmd = build_command("ffplay", "https://example.invalid/v=m22",
+                            max_seconds=30, fullscreen=False, muted=True)
+        self.assertEqual(cmd[0], "ffplay")
+        self.assertIn("-autoexit", cmd)
+        self.assertIn("-an", cmd)
+        self.assertNotIn("-fs", cmd)
+
+    def test_mpv_playlist_keeps_one_window_and_loops(self):
+        cmd = build_playlist_command(
+            ["https://example.invalid/one=m18",
+             "https://example.invalid/two=m18"],
+            "/tmp/mpv.sock",
+            max_seconds=30, fullscreen=False, muted=False, hidden=True)
+        self.assertIn("--window-minimized=yes", cmd)
+        self.assertIn("--keep-open=yes", cmd)
+        self.assertIn("--loop-playlist=inf", cmd)
+        self.assertIn("--prefetch-playlist", cmd)
+        self.assertIn("--input-ipc-server=/tmp/mpv.sock", cmd)
+        self.assertIn("--mute=yes", cmd)
+        self.assertEqual(cmd[-2:],
+                         ["https://example.invalid/one=m18",
+                          "https://example.invalid/two=m18"])
+
+    def test_mpv_single_video_disables_playlist_loop(self):
+        cmd = build_playlist_command(
+            ["https://example.invalid/one=m18"], "/tmp/mpv.sock",
+            max_seconds=30, fullscreen=False, muted=False, hidden=False,
+            loop_playlist=False)
+        self.assertIn("--keep-open=no", cmd)
+        self.assertNotIn("--loop-playlist=inf", cmd)
+        self.assertNotIn("--window-minimized=yes", cmd)
+
+    def test_mpv_playlist_accepts_initial_portrait_zoom(self):
+        cmd = build_playlist_command(
+            ["https://example.invalid/portrait=m18"], "/tmp/mpv.sock",
+            max_seconds=30, fullscreen=False, muted=False, hidden=False,
+            loop_playlist=False, video_zoom=0.35)
+        self.assertIn("--video-zoom=0.35", cmd)
+
+    def test_mpv_playlist_embeds_without_minimizing_parent_window(self):
+        cmd = build_playlist_command(
+            ["https://example.invalid/one=m18"], "/tmp/mpv.sock",
+            max_seconds=30, fullscreen=True, muted=False, hidden=True,
+            window_id=12345)
+        self.assertIn("--wid=12345", cmd)
+        self.assertNotIn("--window-minimized=yes", cmd)
+        self.assertNotIn("--fullscreen", cmd)
+
+    def test_mpv_bitmap_overlay_writes_raw_bgra_frame(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            session = MpvSession.__new__(MpvSession)
+            session._temp_dir = type(
+                "TempDir", (), {"name": temp_dir})()
+            commands = []
+            session._command = lambda *args: commands.append(args)
+
+            session.update_overlay(bytes((10, 20, 30, 40)), 1, 1)
+
+            self.assertEqual(len(commands), 1)
+            name, options = commands[0]
+            self.assertEqual(name, "overlay-add")
+            self.assertEqual(options["fmt"], "bgra")
+            self.assertEqual(options["w"], 1)
+            self.assertEqual(options["h"], 1)
+            self.assertEqual(options["stride"], 4)
+            with open(options["file"], "rb") as overlay_file:
+                self.assertEqual(overlay_file.read(), bytes((10, 20, 30, 40)))
+
+    def test_play_seconds_caps_at_max(self):
+        self.assertEqual(play_seconds(30.5, 60), 30.5)
+        self.assertEqual(play_seconds(191.0, 60), 60)
+        self.assertEqual(play_seconds(None, 60), 60)
+
+
+if __name__ == "__main__":
+    unittest.main()
