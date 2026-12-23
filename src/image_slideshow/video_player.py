@@ -47,6 +47,18 @@ def play_seconds(duration_seconds: float | None,
     return max_seconds
 
 
+def _embed_args(window_id: int) -> list[str]:
+    args = [f"--wid={window_id}"]
+    # On Wayland/XWayland sessions, mpv may pick a native Wayland GPU context
+    # and ignore an X11 --wid, opening a floating window sized to the video.
+    if os.environ.get("DISPLAY") and (
+        os.environ.get("WAYLAND_DISPLAY")
+        or os.environ.get("XDG_SESSION_TYPE") == "wayland"
+    ):
+        args.append("--gpu-context=x11egl")
+    return args
+
+
 def build_command(player: str, url: str, *, max_seconds: float = 60,
                   fullscreen: bool = True, muted: bool = False,
                   window_id: int | None = None,
@@ -61,7 +73,7 @@ def build_command(player: str, url: str, *, max_seconds: float = 60,
             f"--length={max_seconds:g}",
         ]
         if window_id is not None:
-            cmd.append(f"--wid={window_id}")
+            cmd.extend(_embed_args(window_id))
         elif fullscreen:
             cmd.append("--fullscreen")
         else:
@@ -107,7 +119,7 @@ def build_playlist_command(urls: list[str], socket_path: str, *,
     if loop_playlist:
         cmd.extend(["--loop-playlist=inf", "--prefetch-playlist"])
     if window_id is not None:
-        cmd.append(f"--wid={window_id}")
+        cmd.extend(_embed_args(window_id))
     elif fullscreen:
         cmd.append("--fullscreen")
     else:

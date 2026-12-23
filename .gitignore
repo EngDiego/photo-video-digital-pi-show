@@ -1,0 +1,4 @@
+
+.env
+/src/image_slideshow/__pycache__
+/test/__pycache__
