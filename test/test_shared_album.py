@@ -1,5 +1,6 @@
 """Unit tests for the shared-album parser. No network access."""
 
+import os
 import unittest
 import tempfile
 from types import SimpleNamespace
@@ -446,6 +447,24 @@ class TestVideoPlayer(unittest.TestCase):
         self.assertIn("--wid=12345", cmd)
         self.assertNotIn("--window-minimized=yes", cmd)
         self.assertNotIn("--fullscreen", cmd)
+
+    def test_mpv_embed_forces_x11egl_on_wayland_with_xwayland(self):
+        with patch.dict(
+            os.environ,
+            {"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0"},
+            clear=False,
+        ):
+            single = build_command(
+                "mpv", "https://example.invalid/v=m22",
+                fullscreen=True, window_id=12345)
+            playlist = build_playlist_command(
+                ["https://example.invalid/one=m18"], "/tmp/mpv.sock",
+                max_seconds=30, fullscreen=True, muted=False, hidden=False,
+                window_id=12345)
+        self.assertIn("--wid=12345", single)
+        self.assertIn("--gpu-context=x11egl", single)
+        self.assertIn("--wid=12345", playlist)
+        self.assertIn("--gpu-context=x11egl", playlist)
 
     def test_mpv_bitmap_overlay_writes_raw_bgra_frame(self):
         with tempfile.TemporaryDirectory() as temp_dir:
