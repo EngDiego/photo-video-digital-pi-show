@@ -395,11 +395,51 @@ def load_photo_surface(url: str, screen_size) -> tuple[pygame.Surface, tuple[int
     return surface, original_size
 
 
-def _render_video_hud(hud: Hud, weather: Weather) -> tuple[bytes, int, int]:
+def _media_metadata_lines(item: MediaItem | None,
+                          language: str = "pt") -> list[str]:
+    """Return one compact label for available capture metadata."""
+    if item is None:
+        return []
+    is_portuguese = language == "pt"
+    if is_portuguese:
+        media_label = "Vídeo" if item.is_video else "Foto"
+        from_label, in_label = "de", "em"
+    else:
+        media_label = "Video" if item.is_video else "Photo"
+        from_label, in_label = "from", "in"
+
+    details = []
+    if isinstance(item.capture_date, date):
+        capture_date = item.capture_date
+        details.append(
+            f"{capture_date.day:02d}/{capture_date.month:02d}/"
+            f"{capture_date.year:04d}")
+    if isinstance(item.capture_location, str):
+        location = " ".join(item.capture_location.split())
+        if location and len(location) <= 120 and "://" not in location:
+            details.append(location)
+    if not details:
+        return []
+
+    line = media_label
+    if isinstance(item.capture_date, date):
+        line += f" {from_label} {details[0]}"
+    if len(details) == 2:
+        location = details[1]
+        line += f" {in_label} {location}"
+    elif (len(details) == 1
+          and not isinstance(item.capture_date, date)):
+        line += f" {in_label} {details[0]}"
+    return [line]
+
+
+def _render_video_hud(
+    hud: Hud, weather: Weather, item: MediaItem | None = None,
+) -> tuple[bytes, int, int]:
     """Render the regular pygame HUD into a transparent mpv bitmap overlay."""
     layer = pygame.Surface((hud.sw, hud.sh), pygame.SRCALPHA, 32)
     layer.fill((0, 0, 0, 0))
-    hud.draw(layer, weather)
+    hud.draw(layer, weather, media_item=item)
 
     image = Image.frombytes(
         "RGBA", layer.get_size(), pygame.image.tostring(layer, "RGBA"))
@@ -414,7 +454,9 @@ def _render_video_hud(hud: Hud, weather: Weather) -> tuple[bytes, int, int]:
     return bgra.tobytes(), hud.sw, hud.sh
 
 
-def _video_hud_text(hud: Hud, weather: Weather) -> str:
+def _video_hud_text(
+    hud: Hud, weather: Weather, item: MediaItem | None = None,
+) -> str:
     """Build a compact text HUD for mpv outputs without bitmap overlays."""
     now = datetime.now()
     language = hud.options["language"]
@@ -459,6 +501,7 @@ def _video_hud_text(hud: Hud, weather: Weather) -> str:
             f"{label} {day.high:.0f}°/{day.low:.0f}° · {rain}")
     if forecast:
         lines.append("   ".join(forecast))
+    lines.extend(_media_metadata_lines(item, language))
     return "\n".join(lines)
 
 
@@ -496,10 +539,12 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
         screen.fill((0, 0, 0))
     else:
         screen.blit(poster, (0, 0))
-    hud.draw(screen, weather)
+    hud.draw(screen, weather, media_item=first)
     pygame.display.flip()
 
     session = None
+    bitmap_overlay = True
+    text_overlay = True
     try:
         session = MpvSession(
             [video_url(item.url, quality) for item in items],
@@ -514,14 +559,31 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
         startup_hud_error_logged = False
 
         def update_startup_hud() -> None:
+            nonlocal bitmap_overlay, text_overlay
             nonlocal startup_hud_error_logged
             try:
-                bgra, width, height = _render_video_hud(hud, weather)
-                session.update_overlay(bgra, width, height)
+                if bitmap_overlay:
+                    bgra, width, height = _render_video_hud(
+                        hud, weather, first)
+                    session.update_overlay(bgra, width, height)
+                elif text_overlay:
+                    session.show_text(_video_hud_text(
+                        hud, weather, first))
             except (RuntimeError, TimeoutError, OSError) as exc:
                 if not startup_hud_error_logged:
                     print(f"HUD unavailable while the video loads: {exc}")
                     startup_hud_error_logged = True
+                if bitmap_overlay:
+                    print("Bitmap HUD overlay unavailable; "
+                          "falling back to mpv text.")
+                    bitmap_overlay = False
+                if text_overlay:
+                    try:
+                        session.show_text(_video_hud_text(
+                            hud, weather, first))
+                    except (RuntimeError, TimeoutError, OSError) as osd_exc:
+                        print(f"mpv text HUD unavailable: {osd_exc}")
+                        text_overlay = False
 
         session.wait_for_frame(on_wait=update_startup_hud)
         session.show(muted=muted)
@@ -538,8 +600,10 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
                 fullscreen=fullscreen,
                 muted=muted,
                 player="mpv",
-                overlay_image=lambda: _render_video_hud(hud, weather),
-                overlay_text=lambda: _video_hud_text(hud, weather),
+                overlay_image=lambda: _render_video_hud(
+                    hud, weather, item),
+                overlay_text=lambda: _video_hud_text(
+                    hud, weather, item),
                 window_id=window_id,
                 video_zoom=_portrait_zoom(
                     item, portrait_video_zoom),
@@ -550,8 +614,6 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
     known_urls = {item.url for item in items}
     last_refresh = time.monotonic()
     last_osd = 0.0
-    bitmap_overlay = True
-    text_overlay = True
     last_zoom_check = 0.0
     last_playlist_position = 0
     try:
@@ -562,6 +624,7 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
                         and event.key in (pygame.K_ESCAPE, pygame.K_q)):
                     return
             now = time.monotonic()
+            current_item = items[last_playlist_position]
             playlist_position: object = last_playlist_position
             zoom_update_failed = False
             if now - last_zoom_check >= 0.25:
@@ -572,6 +635,7 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
                 if (isinstance(playlist_position, int)
                         and playlist_position != last_playlist_position
                         and 0 <= playlist_position < len(items)):
+                    current_item = items[playlist_position]
                     try:
                         session.set_property(
                             "video-zoom",
@@ -586,17 +650,20 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
             if now - last_osd >= 1:
                 try:
                     if bitmap_overlay:
-                        bgra, width, height = _render_video_hud(hud, weather)
+                        bgra, width, height = _render_video_hud(
+                            hud, weather, current_item)
                         session.update_overlay(bgra, width, height)
                     elif text_overlay:
-                        session.show_text(_video_hud_text(hud, weather))
+                        session.show_text(_video_hud_text(
+                            hud, weather, current_item))
                 except (RuntimeError, TimeoutError, OSError) as exc:
                     if bitmap_overlay:
                         print("Bitmap HUD overlay unavailable; "
                               f"falling back to mpv text: {exc}")
                         bitmap_overlay = False
                         try:
-                            session.show_text(_video_hud_text(hud, weather))
+                            session.show_text(_video_hud_text(
+                                hud, weather, current_item))
                         except (RuntimeError, TimeoutError, OSError) as osd_exc:
                             print(f"mpv text HUD unavailable: {osd_exc}")
                             text_overlay = False
@@ -747,6 +814,8 @@ class Hud:
             max(16, int(self.ui_scale * 0.04 * scale)), font_family)
         self.font_meta = load_font(
             max(12, int(self.ui_scale * 0.023 * scale)), font_family)
+        self.font_media_meta = load_font(
+            max(9, int(self.ui_scale * 0.018 * scale)), font_family)
         self.font_current = load_font(
             max(12, int(self.ui_scale * 0.027 * scale)), font_family)
         self.font_temperature = load_font(
@@ -759,7 +828,8 @@ class Hud:
             font_family, weight="medium")
         self.emoji_font = load_emoji_font()
 
-    def draw(self, screen, weather: Weather):
+    def draw(self, screen, weather: Weather,
+             media_item: MediaItem | None = None):
         sw, sh, margin = self.sw, self.sh, self.margin
         ui_scale = self.ui_scale
         now = datetime.now()
@@ -798,6 +868,7 @@ class Hud:
             screen, date_text,
             (margin, margin + clock.get_height() + weekday.get_height() + 2),
             alpha=210)
+        self._draw_media_metadata(screen, media_item)
         current_width = int(sw * 0.23)
         forecast_left = current_width
         footer_padding = max(8, int(ui_scale * 0.012))
@@ -892,6 +963,20 @@ class Hud:
                 (sw - margin - credits.get_width(),
                  sh - max(2, int(sh * 0.006)) - credits.get_height()),
                 alpha=150)
+
+    def _draw_media_metadata(self, screen, item: MediaItem | None) -> None:
+        lines = _media_metadata_lines(item, self.options["language"])
+        max_width = int(self.sw * 0.42)
+        for index, line in enumerate(lines):
+            while line and self.font_media_meta.size(line)[0] > max_width:
+                line = line[:-2] + "…" if len(line) > 2 else line[:-1]
+            if line:
+                metadata = self.font_media_meta.render(line, True, "white")
+                blit_shadowed(
+                    screen, metadata,
+                    (self.sw - self.margin - metadata.get_width(),
+                     self.margin + index * (metadata.get_height() + 3)),
+                    alpha=210)
 
     @staticmethod
     def _draw_text(screen, text, font, position):
@@ -1277,6 +1362,7 @@ def main() -> int:
 
     shown = 0
     current_surface = None
+    current_media_item = None
     previous_surface = None
     fade_started = None
     # (item, surface) for the upcoming item; surface is None for a
@@ -1368,10 +1454,10 @@ def main() -> int:
                     muted=args.video_muted,
                     player=player,
                     overlay_image=(
-                        lambda: _render_video_hud(hud, weather)
+                        lambda: _render_video_hud(hud, weather, item)
                     ) if player == "mpv" else None,
                     overlay_text=(
-                        lambda: _video_hud_text(hud, weather)
+                        lambda: _video_hud_text(hud, weather, item)
                     ) if player == "mpv" else None,
                     window_id=(
                         _pygame_window_id() if player == "mpv" else None
@@ -1391,6 +1477,7 @@ def main() -> int:
             else:
                 previous_surface = current_surface
                 current_surface = surface
+                current_media_item = item
                 last_switch = now
                 fade_started = now if previous_surface is not None else None
             # Pick up items added to the album since the last refresh.
@@ -1415,7 +1502,7 @@ def main() -> int:
                     screen.blit(fading, (0, 0))
             else:
                 screen.blit(current_surface, (0, 0))
-            hud.draw(screen, weather)
+            hud.draw(screen, weather, media_item=current_media_item)
         elif mode == "videos":
             screen.fill((0, 0, 0))
         pygame.display.flip()

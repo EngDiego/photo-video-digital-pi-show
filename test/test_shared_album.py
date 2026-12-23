@@ -9,16 +9,18 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from shared_album import (
-    MediaItem, base_id, display_url, extract_media_items, extract_photo_urls,
-    extract_title, select_items, video_url,
+    MediaItem, _item_from_ds1, base_id, display_url, extract_media_items,
+    extract_photo_urls, extract_title, select_items, video_url,
 )
 from slideshow_pi import (
-    AlbumCollection, ForecastDay, InterleavedShuffleBag, WEATHER_EMOJI, Weather,
-    ShuffleBag, _portrait_zoom, _video_hud_text, compose_frame, load_config,
-    photo_fetch_size, wind_direction,
+    AlbumCollection, ForecastDay, Hud, InterleavedShuffleBag, WEATHER_EMOJI,
+    Weather, ShuffleBag, _media_metadata_lines, _portrait_zoom,
+    _video_hud_text, compose_frame, load_config, photo_fetch_size,
+    wind_direction,
 )
 from video_player import (
     MpvSession, build_command, build_playlist_command, play_seconds,
+    play_video, process_watchdog_seconds,
 )
 
 SYNTHETIC_HTML = """
@@ -115,7 +117,47 @@ class TestExtractMediaItems(unittest.TestCase):
         self.assertEqual((videos[0].width, videos[0].height), (1920, 1080))
         self.assertEqual(photos[0].capture_date, date(2023, 11, 14))
         self.assertEqual(videos[0].capture_date, date(2023, 11, 14))
+        self.assertIsNone(photos[0].capture_location)
         self.assertIsNone(photos[0].duration_seconds)
+
+    def test_extracts_named_capture_location_from_metadata(self):
+        raw = [
+            "AF1QipFoto",
+            ["https://lh3.googleusercontent.com/pw/AP1GczFOTO", 800, 600],
+            1700000000000,
+            "hash",
+            0,
+            1700000001000,
+            [],
+            [],
+            2,
+            {"geoDataExif": {
+                "latitude": -25.4284,
+                "longitude": -49.2733,
+            }},
+        ]
+
+        item = _item_from_ds1(raw)
+
+        self.assertEqual(item.capture_location, "-25.4284, -49.2733")
+
+    def test_extracts_named_place_when_album_metadata_has_one(self):
+        raw = [
+            "AF1QipFoto",
+            ["https://lh3.googleusercontent.com/pw/AP1GczFOTO", 800, 600],
+            1700000000000,
+            "hash",
+            0,
+            1700000001000,
+            [],
+            [],
+            2,
+            {"location": "Curitiba"},
+        ]
+
+        item = _item_from_ds1(raw)
+
+        self.assertEqual(item.capture_location, "Curitiba")
 
     def test_fallback_without_ds1_treats_everything_as_photo(self):
         items = extract_media_items(SYNTHETIC_HTML)
@@ -542,12 +584,94 @@ class TestWeather(unittest.TestCase):
         self.assertEqual(wind_direction(None), "--")
 
 
+class TestHudMediaMetadata(unittest.TestCase):
+    def test_metadata_lines_hide_when_no_capture_metadata_exists(self):
+        self.assertEqual(_media_metadata_lines(MediaItem("photo")), [])
+        self.assertEqual(
+            _media_metadata_lines(MediaItem("video", is_video=True)), [])
+
+    def test_metadata_lines_hide_missing_location(self):
+        item = MediaItem(
+            "photo", capture_date=date(2023, 11, 14))
+
+        self.assertEqual(
+            _media_metadata_lines(item), ["Foto de 14/11/2023"])
+
+    def test_metadata_lines_include_available_location(self):
+        item = MediaItem(
+            "photo",
+            capture_date=date(2023, 11, 14),
+            capture_location="Mafra-SC",
+        )
+
+        self.assertEqual(_media_metadata_lines(item),
+                         ["Foto de 14/11/2023 em Mafra-SC"])
+
+    def test_metadata_lines_show_only_available_video_location(self):
+        item = MediaItem(
+            "video", is_video=True, capture_location="Mafra-SC")
+
+        self.assertEqual(
+            _media_metadata_lines(item), ["Vídeo em Mafra-SC"])
+
+    def test_metadata_lines_format_available_video_date(self):
+        item = MediaItem(
+            "video", is_video=True, capture_date=date(2024, 12, 14))
+
+        self.assertEqual(
+            _media_metadata_lines(item), ["Vídeo de 14/12/2024"])
+
+    def test_metadata_lines_translate_to_english(self):
+        photo = MediaItem(
+            "photo", capture_date=date(2024, 12, 14),
+            capture_location="Mafra-SC")
+        video = MediaItem(
+            "video", is_video=True, capture_location="Mafra-SC")
+
+        self.assertEqual(
+            _media_metadata_lines(photo, "en"),
+            ["Photo from 14/12/2024 in Mafra-SC"])
+        self.assertEqual(
+            _media_metadata_lines(video, "en"), ["Video in Mafra-SC"])
+
+    def test_draws_metadata_aligned_to_the_upper_right(self):
+        hud = Hud.__new__(Hud)
+        hud.sw = 1280
+        hud.margin = 20
+        hud.options = {"language": "pt"}
+        hud.font_media_meta = Mock()
+        hud.font_media_meta.size.side_effect = lambda text: (
+            len(text) * 8, 14)
+        metadata_surface = Mock()
+        metadata_surface.get_width.return_value = 200
+        metadata_surface.get_height.return_value = 14
+        hud.font_media_meta.render.return_value = metadata_surface
+        item = MediaItem(
+            "photo",
+            capture_date=date(2023, 11, 14),
+            capture_location="Mafra-SC",
+        )
+
+        with patch("slideshow_pi.blit_shadowed") as draw_text:
+            hud._draw_media_metadata(object(), item)
+
+        self.assertEqual(
+            [call.args[1] for call in draw_text.call_args_list],
+            [metadata_surface],
+        )
+        self.assertEqual(
+            [call.args[2] for call in draw_text.call_args_list],
+            [(1060, 20)],
+        )
+
+
 class TestVideoPlayer(unittest.TestCase):
     def test_mpv_command_streams_without_disk_cache(self):
         cmd = build_command("mpv", "https://example.invalid/v=m22",
                             max_seconds=60, fullscreen=True)
         self.assertEqual(cmd[0], "mpv")
         self.assertIn("--fullscreen", cmd)
+        self.assertIn("--osd-level=1", cmd)
         self.assertIn("--cache=yes", cmd)
         self.assertNotIn("--cache-on-disk=yes", cmd)
         self.assertTrue(any(c.startswith("--demuxer-max-bytes=")
@@ -680,6 +804,30 @@ class TestVideoPlayer(unittest.TestCase):
         session._command.assert_called_once_with(
             "show-text", "Test HUD", 1200, 1)
 
+    def test_video_retries_with_text_hud_after_startup_failure(self):
+        session = Mock()
+        session.process.poll.side_effect = [None, None, 0]
+        session.wait_for_frame.side_effect = RuntimeError(
+            "bitmap overlay failed")
+
+        with (
+            patch("video_player.MpvSession", return_value=session),
+            patch("video_player.build_command") as build_command,
+            patch("video_player.time.sleep"),
+        ):
+            result = play_video(
+                "https://example.invalid/v=m22",
+                player="mpv",
+                overlay_image=Mock(return_value=(b"", 0, 0)),
+                overlay_text=Mock(return_value="Test HUD"),
+            )
+
+        self.assertTrue(result)
+        session.show.assert_called_once_with(muted=False)
+        session.show_text.assert_called_once_with("Test HUD")
+        session.close.assert_called_once_with()
+        build_command.assert_not_called()
+
     def test_video_hud_text_fallback_is_localized(self):
         weather = Weather(0, 0)
         weather.temperature = 21
@@ -707,6 +855,14 @@ class TestVideoPlayer(unittest.TestCase):
         self.assertIn("nascer do sol 06:30", portuguese_text)
         self.assertIn("Hoje 22°/12°", portuguese_text)
 
+        media_item = MediaItem(
+            "photo",
+            capture_date=date(2023, 11, 14),
+            capture_location="Curitiba",
+        )
+        metadata_text = _video_hud_text(hud, weather, media_item)
+        self.assertIn("Foto de 14/11/2023 em Curitiba", metadata_text)
+
         hud.options["language"] = "en"
         english_text = _video_hud_text(hud, weather)
 
@@ -719,6 +875,10 @@ class TestVideoPlayer(unittest.TestCase):
         self.assertEqual(play_seconds(30.5, 60), 30.5)
         self.assertEqual(play_seconds(191.0, 60), 60)
         self.assertEqual(play_seconds(None, 60), 60)
+
+    def test_process_watchdog_allows_video_startup_before_playback_limit(self):
+        self.assertEqual(process_watchdog_seconds(None, 60), 200)
+        self.assertEqual(process_watchdog_seconds(30.5, 60), 170.5)
 
 
 if __name__ == "__main__":

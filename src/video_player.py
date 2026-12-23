@@ -26,8 +26,9 @@ from collections.abc import Callable
 DEMUXER_MAX_BYTES = "32MiB"
 DEMUXER_MAX_BACK_BYTES = "8MiB"
 
-# Extra seconds beyond the expected play time before we kill a hung
-# player (slow start, stalled network) and move on with the show.
+# Playback duration is enforced by the player after media playback begins.
+# Allow a full startup window before the wall-clock watchdog can intervene.
+PLAYER_STARTUP_TIMEOUT_SECONDS = 120
 STARTUP_GRACE_SECONDS = 20
 
 
@@ -45,6 +46,14 @@ def play_seconds(duration_seconds: float | None,
     if duration_seconds and duration_seconds > 0:
         return min(duration_seconds, max_seconds)
     return max_seconds
+
+
+def process_watchdog_seconds(duration_seconds: float | None,
+                             max_seconds: float) -> float:
+    """Return a wall-clock safety timeout that does not consume playback time."""
+    return (play_seconds(duration_seconds, max_seconds)
+            + PLAYER_STARTUP_TIMEOUT_SECONDS
+            + STARTUP_GRACE_SECONDS)
 
 
 def _embed_args(window_id: int) -> list[str]:
@@ -68,6 +77,7 @@ def build_command(player: str, url: str, *, max_seconds: float = 60,
         cmd = [
             "mpv", "--no-config", "--no-osc", "--really-quiet",
             "--cache=yes",  # RAM cache only; never --cache-on-disk
+            "--osd-level=1",
             f"--demuxer-max-bytes={DEMUXER_MAX_BYTES}",
             f"--demuxer-max-back-bytes={DEMUXER_MAX_BACK_BYTES}",
             f"--length={max_seconds:g}",
@@ -311,6 +321,41 @@ class MpvSession:
             self._temp_dir.cleanup()
 
 
+def _play_with_text_hud(session: MpvSession, *,
+                        overlay_text: Callable[[], str] | None,
+                        muted: bool,
+                        stop_requested: Callable[[], bool] | None,
+                        deadline: float) -> bool:
+    """Keep a video's HUD visible using mpv's OSD if bitmap setup fails."""
+    if overlay_text is None or session.process.poll() is not None:
+        return False
+
+    try:
+        session.show(muted=muted)
+        last_update = 0.0
+        while session.process.poll() is None:
+            if stop_requested is not None and stop_requested():
+                break
+            now = time.monotonic()
+            if now >= deadline:
+                session.process.terminate()
+                try:
+                    session.process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    session.process.kill()
+                    session.process.wait()
+                print("Video timed out and was stopped; continuing.")
+                break
+            if now - last_update >= 1:
+                session.show_text(overlay_text())
+                last_update = now
+            time.sleep(0.1)
+        return True
+    except (OSError, RuntimeError, TimeoutError) as exc:
+        print(f"mpv text HUD unavailable; trying basic playback: {exc}")
+        return False
+
+
 def play_video(url: str, *, duration_seconds: float | None = None,
                max_seconds: float = 60, fullscreen: bool = True,
                muted: bool = False, player: str | None = None,
@@ -327,15 +372,20 @@ def play_video(url: str, *, duration_seconds: float | None = None,
     player = player or find_player()
     if player is None:
         return False
-    if player == "mpv" and overlay_image is not None:
-        session = MpvSession(
-            [url], max_seconds=max_seconds, fullscreen=fullscreen,
-            muted=muted, hidden=False, loop_playlist=False,
-            window_id=window_id, video_zoom=video_zoom)
+    if (player == "mpv"
+            and (overlay_image is not None or overlay_text is not None)):
+        session = None
+        deadline = time.monotonic() + process_watchdog_seconds(
+            duration_seconds, max_seconds)
         try:
+            session = MpvSession(
+                [url], max_seconds=max_seconds, fullscreen=fullscreen,
+                muted=muted, hidden=False, loop_playlist=False,
+                window_id=window_id, video_zoom=video_zoom)
             startup_hud_error_logged = False
 
             def update_startup_hud() -> None:
+                nonlocal overlay_image, overlay_text
                 nonlocal startup_hud_error_logged
                 try:
                     if overlay_image is not None:
@@ -348,6 +398,14 @@ def play_video(url: str, *, duration_seconds: float | None = None,
                         print(
                             f"HUD unavailable while the video loads: {exc}")
                         startup_hud_error_logged = True
+                    if overlay_image is not None:
+                        overlay_image = None
+                    if overlay_text is not None:
+                        try:
+                            session.show_text(overlay_text())
+                        except (OSError, RuntimeError, TimeoutError) as osd_exc:
+                            print(f"mpv text HUD unavailable: {osd_exc}")
+                            overlay_text = None
 
             session.wait_for_frame(on_wait=update_startup_hud)
             session.show(muted=muted)
@@ -383,31 +441,38 @@ def play_video(url: str, *, duration_seconds: float | None = None,
                     last_overlay_update = now
                 time.sleep(0.1)
         except (OSError, RuntimeError, TimeoutError) as exc:
-            print(f"Could not start mpv with HUD; falling back to basic "
-                  f"playback: {exc}")
-            session.close()
+            print(f"Could not start mpv with bitmap HUD; trying text OSD: "
+                  f"{exc}")
+            if (session is not None
+                    and _play_with_text_hud(
+                        session, overlay_text=overlay_text, muted=muted,
+                        stop_requested=stop_requested, deadline=deadline)):
+                return True
+            if session is not None:
+                session.close()
+                session = None
             cmd = build_command(
                 "mpv", url, max_seconds=max_seconds,
                 fullscreen=fullscreen, muted=muted,
                 window_id=window_id, video_zoom=video_zoom)
-            timeout = play_seconds(duration_seconds, max_seconds) \
-                + STARTUP_GRACE_SECONDS
+            timeout = process_watchdog_seconds(
+                duration_seconds, max_seconds)
             try:
                 subprocess.run(cmd, timeout=timeout, check=False)
             except subprocess.TimeoutExpired:
                 print("Video timed out and was stopped; continuing.")
             except OSError as fallback_exc:
-                print(f"Falha ao executar mpv: {fallback_exc}")
+                print(f"Could not run mpv: {fallback_exc}")
         finally:
-            session.close()
+            if session is not None:
+                session.close()
         return True
 
     cmd = build_command(player, url, max_seconds=max_seconds,
                         fullscreen=fullscreen, muted=muted,
                         window_id=window_id if player == "mpv" else None,
                         video_zoom=video_zoom if player == "mpv" else 0)
-    timeout = play_seconds(duration_seconds, max_seconds) \
-        + STARTUP_GRACE_SECONDS
+    timeout = process_watchdog_seconds(duration_seconds, max_seconds)
     process = None
     try:
         process = subprocess.Popen(cmd)

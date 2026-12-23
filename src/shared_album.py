@@ -87,7 +87,7 @@ def video_url(url: str, quality: str = "m22") -> str:
 
 @dataclass(frozen=True)
 class MediaItem:
-    """One album item: a photo, or a video with poster + duration."""
+    """One album item with optional capture date and location metadata."""
 
     url: str  # lh3 base URL (no =suffix); poster image for videos
     is_video: bool = False
@@ -95,6 +95,7 @@ class MediaItem:
     width: int | None = None
     height: int | None = None
     capture_date: date | None = None
+    capture_location: str | None = None
 
 
 # In the album page's embedded data (the 'ds:1' AF_initDataCallback
@@ -126,6 +127,90 @@ def _capture_date(raw: list) -> date | None:
             (timestamp + offset) / 1000, timezone.utc).date()
     except (OverflowError, OSError, ValueError):
         return None
+
+
+def _capture_location(raw: list) -> str | None:
+    """Read an explicitly named place or coordinate pair from item metadata."""
+    place_fields = {
+        "address", "city", "country", "geodata", "geodataexif",
+        "geolocation", "locality", "location", "place", "placename",
+        "region",
+    }
+    place_name_fields = {
+        "address", "city", "displayname", "formattedaddress", "locality",
+        "name", "placename", "country", "region",
+    }
+    latitude_fields = {"gpslatitude", "lat", "latitude"}
+    longitude_fields = {"gpslongitude", "lon", "lng", "longitude"}
+
+    def normalized_key(key: object) -> str:
+        return re.sub(r"[^a-z]", "", str(key).lower())
+
+    def clean_place(value: object) -> str | None:
+        if not isinstance(value, str):
+            return None
+        place = " ".join(value.split())
+        if (not place or len(place) > 120 or "://" in place
+                or "lh3.googleusercontent.com" in place):
+            return None
+        return place
+
+    def visit(value: object, in_place: bool = False) -> str | None:
+        if isinstance(value, dict):
+            fields = {
+                normalized_key(key): child for key, child in value.items()
+            }
+            if in_place:
+                for key in place_name_fields:
+                    place = clean_place(fields.get(key))
+                    if place:
+                        return place
+
+            latitude = next(
+                (fields[key] for key in latitude_fields if key in fields),
+                None,
+            )
+            longitude = next(
+                (fields[key] for key in longitude_fields if key in fields),
+                None,
+            )
+            if (isinstance(latitude, (int, float))
+                    and not isinstance(latitude, bool)
+                    and isinstance(longitude, (int, float))
+                    and not isinstance(longitude, bool)
+                    and -90 <= latitude <= 90
+                    and -180 <= longitude <= 180):
+                return f"{latitude:.4f}, {longitude:.4f}"
+
+            for key, child in value.items():
+                normalized = normalized_key(key)
+                if normalized in place_fields:
+                    place = clean_place(child)
+                    if place:
+                        return place
+                    place = visit(child, in_place=True)
+                    if place:
+                        return place
+            for child in value.values():
+                if isinstance(child, (dict, list)):
+                    place = visit(child)
+                    if place:
+                        return place
+        elif isinstance(value, list):
+            if (in_place and len(value) == 2
+                    and all(isinstance(part, (int, float))
+                            and not isinstance(part, bool)
+                            for part in value)):
+                latitude, longitude = value
+                if (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+                    return f"{latitude:.4f}, {longitude:.4f}"
+            for child in value:
+                place = visit(child, in_place)
+                if place:
+                    return place
+        return None
+
+    return visit(raw)
 
 
 def _extract_ds1_items(page_html: str) -> list | None:
@@ -204,6 +289,7 @@ def _item_from_ds1(raw) -> MediaItem | None:
         width=width,
         height=height,
         capture_date=_capture_date(raw),
+        capture_location=_capture_location(raw),
     )
 
 
