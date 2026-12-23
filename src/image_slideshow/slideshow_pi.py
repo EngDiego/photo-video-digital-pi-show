@@ -174,6 +174,35 @@ class ShuffleBag:
         return len(self._items)
 
 
+class InterleavedShuffleBag:
+    """Rotate `photos_per_video` random photos, then one random video."""
+
+    def __init__(self, photos, videos, photos_per_video: int, rng=None):
+        self._photo_bag = ShuffleBag(photos, rng=rng)
+        self._video_bag = ShuffleBag(videos, rng=rng)
+        self._photos_per_video = photos_per_video
+        self._photos_shown = 0
+
+    def set_items(self, items) -> None:
+        self._photo_bag.set_items([i for i in items if not i.is_video])
+        self._video_bag.set_items([i for i in items if i.is_video])
+
+    def next(self):
+        if self._photo_bag.total == 0:
+            return self._video_bag.next()
+        if self._video_bag.total == 0:
+            return self._photo_bag.next()
+        if self._photos_shown >= self._photos_per_video:
+            self._photos_shown = 0
+            return self._video_bag.next()
+        self._photos_shown += 1
+        return self._photo_bag.next()
+
+    @property
+    def total(self) -> int:
+        return self._photo_bag.total + self._video_bag.total
+
+
 class Weather:
     """Current weather from Open-Meteo (free, no key), cached 30 min."""
 
@@ -275,12 +304,30 @@ def compose_frame(image: Image.Image, screen_size) -> Image.Image:
     photo_ratio = image.width / image.height
     if photo_ratio >= screen_ratio * 0.72:
         return _cover(image, sw, sh)
-    background = _cover(image, sw, sh).filter(ImageFilter.GaussianBlur(40))
+    blur_size = (max(1, sw // 4), max(1, sh // 4))
+    background = _cover(image, *blur_size).filter(ImageFilter.GaussianBlur(10))
+    background = background.resize((sw, sh), Image.BILINEAR)
     background = Image.blend(background, Image.new("RGB", (sw, sh)), 0.25)
     scale = sh / image.height
     foreground = image.resize((round(image.width * scale), sh), Image.LANCZOS)
     background.paste(foreground, ((sw - foreground.width) // 2, 0))
     return background
+
+
+PHOTO_QUALITY_SCALES = {
+    "low": 0.5,
+    "medium": 0.75,
+    "high": 1.0,
+}
+
+
+def photo_fetch_size(
+    screen_size: tuple[int, int], quality: str = "high"
+) -> tuple[int, int]:
+    """Target box requested from the image CDN for the chosen quality."""
+    scale = PHOTO_QUALITY_SCALES[quality]
+    sw, sh = screen_size
+    return max(1, round(sw * scale)), max(1, round(sh * scale))
 
 
 def load_photo_surface(url: str, screen_size) -> tuple[pygame.Surface, tuple[int, int]]:
@@ -857,7 +904,8 @@ def load_config(config_path: str) -> tuple[list[str], dict, dict]:
     allowed_settings = {
         "image_interval_seconds", "lat", "lon", "city", "refresh_minutes",
         "windowed", "mode", "video_max_seconds", "video_quality",
-        "video_muted", "portrait_video_zoom", "orientation",
+        "photo_quality", "video_muted", "portrait_video_zoom", "orientation",
+        "photos_per_video",
     }
     unknown_settings = settings.keys() - allowed_settings
     if unknown_settings:
@@ -875,6 +923,11 @@ def load_config(config_path: str) -> tuple[list[str], dict, dict]:
     if settings.get("video_quality", "m22") not in VIDEO_QUALITIES:
         raise ValueError(
             f"{config_path}: 'settings.video_quality' inválida.")
+    if settings.get("photo_quality", "high") not in PHOTO_QUALITY_SCALES:
+        qualities = ", ".join(PHOTO_QUALITY_SCALES)
+        raise ValueError(
+            f"{config_path}: 'settings.photo_quality' deve ser um de: "
+            f"{qualities}.")
     for key in ("windowed", "video_muted"):
         if key in settings and not isinstance(settings[key], bool):
             raise ValueError(f"{config_path}: 'settings.{key}' deve ser booleano.")
@@ -885,11 +938,19 @@ def load_config(config_path: str) -> tuple[list[str], dict, dict]:
                 isinstance(settings[key], bool)
                 or not isinstance(settings[key], (int, float))):
             raise ValueError(f"{config_path}: 'settings.{key}' deve ser numérico.")
-    for key in ("refresh_minutes",):
-        if key in settings and (
-                isinstance(settings[key], bool)
-                or not isinstance(settings[key], int)):
-            raise ValueError(f"{config_path}: 'settings.{key}' deve ser inteiro.")
+    if "refresh_minutes" in settings and (
+            isinstance(settings["refresh_minutes"], bool)
+            or not isinstance(settings["refresh_minutes"], int)):
+        raise ValueError(
+            f"{config_path}: 'settings.refresh_minutes' deve ser inteiro.")
+    photos_per_video = settings.get("photos_per_video")
+    if photos_per_video is not None and (
+            isinstance(photos_per_video, bool)
+            or not isinstance(photos_per_video, int)
+            or photos_per_video < 0):
+        raise ValueError(
+            f"{config_path}: 'settings.photos_per_video' deve ser um inteiro "
+            "maior ou igual a 0, ou ficar vazio/omitido.")
     if "city" in settings and not isinstance(settings["city"], str):
         raise ValueError(f"{config_path}: 'settings.city' deve ser texto.")
     portrait_video_zoom = settings.get("portrait_video_zoom", 0)
@@ -1087,7 +1148,12 @@ def main() -> int:
     hud = Hud(screen.get_size(), city=args.city, options=hud_options)
     weather = Weather(
         args.lat, args.lon, forecast_days=hud_options["forecast_days"])
-    bag = ShuffleBag(selected_items)
+    photos_per_video = settings.get("photos_per_video") or 0
+    bag = (
+        InterleavedShuffleBag(photos, videos, photos_per_video)
+        if mode == "all" and photos_per_video > 0
+        else ShuffleBag(selected_items)
+    )
 
     shown = 0
     current_surface = None
@@ -1118,6 +1184,8 @@ def main() -> int:
         pygame.quit()
         return 0
 
+    photo_quality = settings.get("photo_quality", "high")
+
     def fetch_next():
         item = bag.next()
         if item is None:
@@ -1125,7 +1193,9 @@ def main() -> int:
         if item.is_video:
             return item, None
         w, h = screen.get_size()
-        surface, _ = load_photo_surface(display_url(item.url, w, h), (w, h))
+        fetch_size = photo_fetch_size((w, h), photo_quality)
+        surface, _ = load_photo_surface(
+            display_url(item.url, *fetch_size), (w, h))
         return item, surface
 
     # Start ready to switch, so the first item (photo or video)
@@ -1153,7 +1223,7 @@ def main() -> int:
                 running = False
 
         now = time.monotonic()
-        if next_preloaded is None:
+        if next_preloaded is None and fade_started is None:
             try:
                 next_preloaded = fetch_next()
             except Exception as exc:
