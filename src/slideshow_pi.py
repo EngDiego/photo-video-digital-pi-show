@@ -24,6 +24,7 @@ import math
 import os
 import random
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -33,29 +34,61 @@ import requests
 import yaml
 from PIL import Image, ImageChops, ImageFilter
 
-from .shared_album import (VIDEO_QUALITIES, MediaItem, SharedAlbum,
-                           display_url, select_items, video_url)
-from .video_player import MpvSession, find_player, play_video
+from shared_album import (VIDEO_QUALITIES, MediaItem, SharedAlbum,
+                          display_url, select_items, video_url)
+from video_player import MpvSession, find_player, play_video
 
-WEEKDAYS_PT = ["segunda-feira", "terça-feira", "quarta-feira",
-               "quinta-feira", "sexta-feira", "sábado", "domingo"]
-WEEKDAYS_SHORT_PT = ["Seg.", "Ter.", "Qua.", "Qui.", "Sex.", "Sáb.", "Dom."]
-MONTHS_PT = ["janeiro", "fevereiro", "março", "abril", "maio", "junho",
-             "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]
+HUD_LANGUAGES = ("pt", "en")
+WEEKDAYS = {
+    "pt": ["segunda-feira", "terça-feira", "quarta-feira",
+           "quinta-feira", "sexta-feira", "sábado", "domingo"],
+    "en": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+           "Saturday", "Sunday"],
+}
+WEEKDAYS_SHORT = {
+    "pt": ["Seg.", "Ter.", "Qua.", "Qui.", "Sex.", "Sáb.", "Dom."],
+    "en": ["Mon.", "Tue.", "Wed.", "Thu.", "Fri.", "Sat.", "Sun."],
+}
+MONTHS = {
+    "pt": ["janeiro", "fevereiro", "março", "abril", "maio", "junho",
+           "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"],
+    "en": ["January", "February", "March", "April", "May", "June", "July",
+           "August", "September", "October", "November", "December"],
+}
 
-# WMO weather codes used by Open-Meteo -> (pt-BR description, icon kind).
-WEATHER_PT = {
-    0: ("céu limpo", "sun"), 1: ("predomínio de sol", "sun"),
-    2: ("parcialmente nublado", "cloud-sun"), 3: ("nublado", "cloud"),
-    45: ("neblina", "cloud"), 48: ("neblina", "cloud"),
-    51: ("garoa leve", "rain"), 53: ("garoa", "rain"),
-    55: ("garoa forte", "rain"), 61: ("chuva leve", "rain"),
-    63: ("chuva", "rain"), 65: ("chuva forte", "rain"),
-    71: ("neve leve", "snow"), 73: ("neve", "snow"),
-    75: ("neve forte", "snow"), 80: ("pancadas leves", "rain"),
-    81: ("pancadas de chuva", "rain"), 82: ("pancadas fortes", "rain"),
-    95: ("trovoada", "storm"), 96: ("trovoada com granizo", "storm"),
-    99: ("trovoada com granizo", "storm"),
+# WMO weather codes used by Open-Meteo -> localized description and icon kind.
+WEATHER = {
+    "pt": {
+        0: ("céu limpo", "sun"), 1: ("predomínio de sol", "sun"),
+        2: ("parcialmente nublado", "cloud-sun"), 3: ("nublado", "cloud"),
+        45: ("neblina", "cloud"), 48: ("neblina", "cloud"),
+        51: ("garoa leve", "rain"), 53: ("garoa", "rain"),
+        55: ("garoa forte", "rain"), 61: ("chuva leve", "rain"),
+        63: ("chuva", "rain"), 65: ("chuva forte", "rain"),
+        71: ("neve leve", "snow"), 73: ("neve", "snow"),
+        75: ("neve forte", "snow"), 80: ("pancadas leves", "rain"),
+        81: ("pancadas de chuva", "rain"), 82: ("pancadas fortes", "rain"),
+        95: ("trovoada", "storm"), 96: ("trovoada com granizo", "storm"),
+        99: ("trovoada com granizo", "storm"),
+    },
+    "en": {
+        0: ("clear sky", "sun"), 1: ("mainly clear", "sun"),
+        2: ("partly cloudy", "cloud-sun"), 3: ("overcast", "cloud"),
+        45: ("fog", "cloud"), 48: ("depositing rime fog", "cloud"),
+        51: ("light drizzle", "rain"), 53: ("drizzle", "rain"),
+        55: ("heavy drizzle", "rain"), 61: ("slight rain", "rain"),
+        63: ("rain", "rain"), 65: ("heavy rain", "rain"),
+        71: ("slight snow fall", "snow"), 73: ("snow fall", "snow"),
+        75: ("heavy snow fall", "snow"), 80: ("slight rain showers", "rain"),
+        81: ("rain showers", "rain"), 82: ("heavy rain showers", "rain"),
+        95: ("thunderstorm", "storm"),
+        96: ("thunderstorm with hail", "storm"),
+        99: ("thunderstorm with heavy hail", "storm"),
+    },
+}
+WIND_DIRECTIONS = {
+    "pt": ("N", "NE", "L", "SE", "S", "SO", "O", "NO"),
+    "en": ("N", "NE", "E", "SE", "S", "SW", "W", "NW"),
 }
 
 FADE_SECONDS = 0.8
@@ -118,10 +151,10 @@ def load_emoji_font() -> pygame.font.Font | None:
     return None
 
 
-def wind_direction(degrees: float | None) -> str:
+def wind_direction(degrees: float | None, language: str = "pt") -> str:
     if degrees is None:
         return "--"
-    directions = ("N", "NE", "L", "SE", "S", "SO", "O", "NO")
+    directions = WIND_DIRECTIONS[language]
     return directions[round(degrees / 45) % len(directions)]
 
 
@@ -142,28 +175,44 @@ def load_font(size: int, family: str = "ubuntu",
 
 
 class ShuffleBag:
-    """Random order without repeats until every item was shown once."""
+    """Random order without repeats, with optional items shown first."""
 
-    def __init__(self, items, rng=None):
+    def __init__(self, items, rng=None,
+                 priority: Callable[[MediaItem], bool] | None = None):
         self._rng = rng or random.Random()
         self._items = list(items)
         self._bag: list = []
         self._last = None
+        self._priority = priority
+
+    def _shuffled(self, items):
+        if self._priority is None:
+            bag = list(items)
+            self._rng.shuffle(bag)
+            return bag
+
+        preferred = [item for item in items if self._priority(item)]
+        remaining = [item for item in items if not self._priority(item)]
+        self._rng.shuffle(preferred)
+        self._rng.shuffle(remaining)
+        return remaining + preferred
 
     def set_items(self, items):
         new = [i for i in items if i not in self._items]
         self._items = list(items)
-        # Photos added to the album join the current cycle.
-        self._bag.extend(new)
-        self._rng.shuffle(self._bag)
+        # New media items join the current cycle.
+        if self._priority is None:
+            self._bag.extend(new)
+            self._rng.shuffle(self._bag)
+        else:
+            self._bag.extend(self._shuffled(new))
 
     def next(self):
         if not self._items:
             return None
         if not self._bag:
-            self._bag = list(self._items)
-            self._rng.shuffle(self._bag)
-            # Avoid showing the same photo twice across the reshuffle.
+            self._bag = self._shuffled(self._items)
+            # Avoid showing the same item twice across the reshuffle.
             if len(self._bag) > 1 and self._bag[-1] == self._last:
                 self._bag[-1], self._bag[0] = self._bag[0], self._bag[-1]
         self._last = self._bag.pop()
@@ -177,9 +226,10 @@ class ShuffleBag:
 class InterleavedShuffleBag:
     """Rotate `photos_per_video` random photos, then one random video."""
 
-    def __init__(self, photos, videos, photos_per_video: int, rng=None):
-        self._photo_bag = ShuffleBag(photos, rng=rng)
-        self._video_bag = ShuffleBag(videos, rng=rng)
+    def __init__(self, photos, videos, photos_per_video: int, rng=None,
+                 priority: Callable[[MediaItem], bool] | None = None):
+        self._photo_bag = ShuffleBag(photos, rng=rng, priority=priority)
+        self._video_bag = ShuffleBag(videos, rng=rng, priority=priority)
         self._photos_per_video = photos_per_video
         self._photos_shown = 0
 
@@ -207,10 +257,11 @@ class Weather:
     """Current weather from Open-Meteo (free, no key), cached 30 min."""
 
     def __init__(self, lat: float, lon: float, cache_seconds: int = 1800,
-                 forecast_days: int = 5):
+                 forecast_days: int = 5, language: str = "pt"):
         self.lat, self.lon = lat, lon
         self.cache_seconds = cache_seconds
         self.forecast_days = forecast_days
+        self.language = language
         self.temperature: float | None = None
         self.code: int | None = None
         self.wind_speed: float | None = None
@@ -276,7 +327,7 @@ class Weather:
 
     @property
     def icon_kind(self) -> str:
-        return WEATHER_PT.get(self.code, ("", "cloud"))[1]
+        return WEATHER[self.language].get(self.code, ("", "cloud"))[1]
 
 
 def _cover(image: Image.Image, sw: int, sh: int) -> Image.Image:
@@ -366,30 +417,42 @@ def _render_video_hud(hud: Hud, weather: Weather) -> tuple[bytes, int, int]:
 def _video_hud_text(hud: Hud, weather: Weather) -> str:
     """Build a compact text HUD for mpv outputs without bitmap overlays."""
     now = datetime.now()
+    language = hud.options["language"]
+    weekday = WEEKDAYS[language][now.weekday()]
+    if language == "pt":
+        weekday = weekday.capitalize()
+    month = MONTHS[language][now.month - 1]
+    date_text = (
+        f"{weekday}, {now.day} de {month} de {now.year}"
+        if language == "pt"
+        else f"{weekday}, {month} {now.day}, {now.year}"
+    )
     lines = [
         now.strftime("%H:%M"),
-        f"{WEEKDAYS_PT[now.weekday()].capitalize()}, "
-        f"{now.day} de {MONTHS_PT[now.month - 1]} de {now.year}",
+        date_text,
     ]
     current = [hud.city]
     if (weather.temperature is not None
             and hud.options["show_current_temperature"]):
         current.append(f"{weather.temperature:.0f}°")
     if weather.code is not None:
-        current.append(WEATHER_PT.get(weather.code, ("", ""))[0])
+        current.append(WEATHER[language].get(weather.code, ("", ""))[0])
     if hud.options["show_wind"] and weather.wind_speed is not None:
+        wind_label = "vento" if language == "pt" else "wind"
         current.append(
-            f"vento {weather.wind_speed:.0f} m/s "
-            f"{wind_direction(weather.wind_direction_degrees)}")
+            f"{wind_label} {weather.wind_speed:.0f} m/s "
+            f"{wind_direction(weather.wind_direction_degrees, language)}")
     if (hud.options["show_sunrise"] and weather.forecast
             and weather.forecast[0].sunrise):
-        current.append(f"nascer do sol {weather.forecast[0].sunrise}")
+        sunrise_label = "nascer do sol" if language == "pt" else "sunrise"
+        current.append(f"{sunrise_label} {weather.forecast[0].sunrise}")
     lines.append(" · ".join(current))
 
     forecast = []
     for day in weather.forecast[:hud.options["forecast_days"]]:
-        label = ("Hoje" if day.date == now.date()
-                 else WEEKDAYS_SHORT_PT[day.date.weekday()])
+        today_label = "Hoje" if language == "pt" else "Today"
+        label = (today_label if day.date == now.date()
+                 else WEEKDAYS_SHORT[language][day.date.weekday()])
         rain = (f"{day.precipitation_probability}%"
                 if day.precipitation_probability is not None else "--")
         forecast.append(
@@ -429,7 +492,7 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
         poster, _ = load_photo_surface(
             display_url(first.url, *screen_size), screen_size)
     except (OSError, requests.RequestException, ValueError) as exc:
-        print(f"Não foi possível carregar o pôster do vídeo: {exc}")
+        print(f"Could not load the video poster: {exc}")
         screen.fill((0, 0, 0))
     else:
         screen.blit(poster, (0, 0))
@@ -448,12 +511,25 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
             video_zoom=_portrait_zoom(
                 items[0], portrait_video_zoom),
         )
-        session.wait_for_frame()
+        startup_hud_error_logged = False
+
+        def update_startup_hud() -> None:
+            nonlocal startup_hud_error_logged
+            try:
+                bgra, width, height = _render_video_hud(hud, weather)
+                session.update_overlay(bgra, width, height)
+            except (RuntimeError, TimeoutError, OSError) as exc:
+                if not startup_hud_error_logged:
+                    print(f"HUD unavailable while the video loads: {exc}")
+                    startup_hud_error_logged = True
+
+        session.wait_for_frame(on_wait=update_startup_hud)
         session.show(muted=muted)
     except (RuntimeError, TimeoutError, OSError) as exc:
         if session is not None:
             session.close()
-        print(f"Falha ao iniciar playlist com HUD; usando reprodução simples: {exc}")
+        print(f"Could not start the video playlist with HUD; "
+              f"falling back to individual playback: {exc}")
         for item in items:
             play_video(
                 video_url(item.url, quality),
@@ -470,7 +546,7 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
             )
         return
 
-    print(f"Playlist de vídeos iniciada ({len(items)} vídeos)")
+    print(f"Video playlist started ({len(items)} videos)")
     known_urls = {item.url for item in items}
     last_refresh = time.monotonic()
     last_osd = 0.0
@@ -504,7 +580,7 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
                                 portrait_video_zoom))
                         last_playlist_position = playlist_position
                     except (RuntimeError, TimeoutError, OSError) as exc:
-                        print(f"Não foi possível ajustar o vídeo vertical: {exc}")
+                        print(f"Could not adjust portrait video: {exc}")
                         zoom_update_failed = True
                 last_zoom_check = now + (1 if zoom_update_failed else 0)
             if now - last_osd >= 1:
@@ -516,17 +592,16 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
                         session.show_text(_video_hud_text(hud, weather))
                 except (RuntimeError, TimeoutError, OSError) as exc:
                     if bitmap_overlay:
-                        print(
-                            "Camada gráfica do HUD indisponível; "
-                            f"usando texto do mpv: {exc}")
+                        print("Bitmap HUD overlay unavailable; "
+                              f"falling back to mpv text: {exc}")
                         bitmap_overlay = False
                         try:
                             session.show_text(_video_hud_text(hud, weather))
                         except (RuntimeError, TimeoutError, OSError) as osd_exc:
-                            print(f"HUD textual do mpv indisponível: {osd_exc}")
+                            print(f"mpv text HUD unavailable: {osd_exc}")
                             text_overlay = False
                     else:
-                        print(f"HUD textual do mpv indisponível: {exc}")
+                        print(f"mpv text HUD unavailable: {exc}")
                         text_overlay = False
                 last_osd = now
             if now - last_refresh >= refresh_seconds:
@@ -540,7 +615,7 @@ def _play_videos_playlist(screen, bag, album, hud, weather, *, quality: str,
                             items.append(item)
                     last_refresh = time.monotonic()
                 except requests.RequestException as exc:
-                    print(f"Falha ao atualizar o álbum: {exc}")
+                    print(f"Could not refresh the album: {exc}")
             pygame.time.wait(50)
     finally:
         session.close()
@@ -642,6 +717,7 @@ class Hud:
         self.sw, self.sh = sw, sh
         self.city = city
         self.options = {
+            "language": "pt",
             "footer_opacity": 45,
             "footer_top_ratio": 0.75,
             "margin_ratio": 0.025,
@@ -687,6 +763,7 @@ class Hud:
         sw, sh, margin = self.sw, self.sh, self.margin
         ui_scale = self.ui_scale
         now = datetime.now()
+        language = self.options["language"]
         weather.refresh()
 
         footer_top = int(sh * self.options["footer_top_ratio"])
@@ -704,10 +781,18 @@ class Hud:
                 (margin + clock.get_width() + 4, margin + int(ui_scale * 0.01)),
                 alpha=210)
 
+        weekday_name = WEEKDAYS[language][now.weekday()]
+        if language == "pt":
+            weekday_name = weekday_name.capitalize()
         weekday = self.font_date.render(
-            f"{WEEKDAYS_PT[now.weekday()].capitalize()},", True, "white")
+            f"{weekday_name},", True, "white")
+        date_label = (
+            f"{now.day} de {MONTHS[language][now.month - 1]}"
+            if language == "pt"
+            else f"{MONTHS[language][now.month - 1]} {now.day}"
+        )
         date_text = self.font_meta.render(
-            f"{MONTHS_PT[now.month - 1]} {now.day}", True, "white")
+            date_label, True, "white")
         blit_shadowed(screen, weekday, (margin, margin + clock.get_height()))
         blit_shadowed(
             screen, date_text,
@@ -722,7 +807,7 @@ class Hud:
         if self.options["show_wind"]:
             wind_text = (
                 f"{weather.wind_speed:.0f} m/s "
-                f"{wind_direction(weather.wind_direction_degrees)}"
+                f"{wind_direction(weather.wind_direction_degrees, language)}"
                 if weather.wind_speed is not None else "--"
             )
             self._draw_emoji_symbol(
@@ -755,8 +840,9 @@ class Hud:
         column_width = forecast_width / columns
         for index, forecast in enumerate(forecasts):
             center = round(forecast_left + (index + 0.5) * column_width)
-            label = ("Hoje" if forecast.date == now.date()
-                     else WEEKDAYS_SHORT_PT[forecast.date.weekday()])
+            today_label = "Hoje" if language == "pt" else "Today"
+            label = (today_label if forecast.date == now.date()
+                     else WEEKDAYS_SHORT[language][forecast.date.weekday()])
             self._draw_centered_plain(
                 screen, label, self.font_forecast_day, center,
                 footer_top + footer_padding, "white")
@@ -827,7 +913,8 @@ class Hud:
         if emoji and self._draw_emoji_symbol(screen, emoji, x, y, size):
             return
         draw_weather_icon(
-            screen, WEATHER_PT.get(code, ("", "cloud"))[1],
+            screen, WEATHER[self.options["language"]].get(
+                code, ("", "cloud"))[1],
             x + size // 2, y + size // 2, size // 2)
 
     def _draw_emoji_symbol(self, screen, emoji, x, y, size) -> bool:
@@ -859,11 +946,12 @@ class AlbumCollection:
                 items_by_url.setdefault(item.url, item)
         self.items = list(items_by_url.values())
         self.title = (self.albums[0].title if len(self.albums) == 1
-                      else f"{len(self.albums)} álbuns")
+                      else f"{len(self.albums)} albums")
         return self.items
 
 
 DEFAULT_HUD_OPTIONS = {
+    "language": "pt",
     "footer_opacity": 45,
     "footer_top_ratio": 0.75,
     "margin_ratio": 0.025,
@@ -887,149 +975,157 @@ def load_config(config_path: str) -> tuple[list[str], dict, dict]:
         with open(config_path, encoding="utf-8") as config_file:
             config = yaml.safe_load(config_file)
     except (OSError, yaml.YAMLError) as exc:
-        raise ValueError(f"Não foi possível ler {config_path}: {exc}") from exc
+        raise ValueError(f"Could not read {config_path}: {exc}") from exc
 
     if not isinstance(config, dict):
-        raise ValueError(f"{config_path} deve conter um objeto YAML.")
+        raise ValueError(f"{config_path} must contain a YAML object.")
     albums = config.get("albums")
     if (not isinstance(albums, list) or not albums
             or any(not isinstance(url, str) or not url.strip()
                    for url in albums)):
         raise ValueError(
-            f"{config_path}: 'albums' deve ser uma lista não vazia de links.")
+            f"{config_path}: 'albums' must be a non-empty list of URLs.")
 
     settings = config.get("settings", {})
     if not isinstance(settings, dict):
-        raise ValueError(f"{config_path}: 'settings' deve ser um objeto.")
+        raise ValueError(f"{config_path}: 'settings' must be an object.")
     allowed_settings = {
         "image_interval_seconds", "lat", "lon", "city", "refresh_minutes",
         "windowed", "mode", "video_max_seconds", "video_quality",
         "photo_quality", "video_muted", "portrait_video_zoom", "orientation",
-        "photos_per_video",
+        "photos_per_video", "same_month_archive_priority",
     }
     unknown_settings = settings.keys() - allowed_settings
     if unknown_settings:
         unknown = ", ".join(sorted(unknown_settings))
-        raise ValueError(f"{config_path}: configuração desconhecida: {unknown}")
+        raise ValueError(f"{config_path}: unknown setting(s): {unknown}")
 
     if settings.get("mode", "all") not in ("all", "videos", "photos"):
         raise ValueError(
-            f"{config_path}: 'settings.mode' deve ser all, videos ou photos.")
+            f"{config_path}: 'settings.mode' must be all, videos or photos.")
     if settings.get("orientation", "both") not in (
             "both", "landscape", "portrait"):
         raise ValueError(
-            f"{config_path}: 'settings.orientation' deve ser both, "
-            "landscape ou portrait.")
+            f"{config_path}: 'settings.orientation' must be both, "
+            "landscape or portrait.")
     if settings.get("video_quality", "m22") not in VIDEO_QUALITIES:
         raise ValueError(
-            f"{config_path}: 'settings.video_quality' inválida.")
+            f"{config_path}: invalid 'settings.video_quality'.")
     if settings.get("photo_quality", "high") not in PHOTO_QUALITY_SCALES:
         qualities = ", ".join(PHOTO_QUALITY_SCALES)
         raise ValueError(
-            f"{config_path}: 'settings.photo_quality' deve ser um de: "
+            f"{config_path}: 'settings.photo_quality' must be one of: "
             f"{qualities}.")
-    for key in ("windowed", "video_muted"):
+    for key in (
+            "windowed", "video_muted", "same_month_archive_priority"):
         if key in settings and not isinstance(settings[key], bool):
-            raise ValueError(f"{config_path}: 'settings.{key}' deve ser booleano.")
+            raise ValueError(
+                f"{config_path}: 'settings.{key}' must be a boolean.")
     for key in (
             "image_interval_seconds", "lat", "lon", "video_max_seconds",
             "portrait_video_zoom"):
         if key in settings and (
                 isinstance(settings[key], bool)
                 or not isinstance(settings[key], (int, float))):
-            raise ValueError(f"{config_path}: 'settings.{key}' deve ser numérico.")
+                raise ValueError(
+                    f"{config_path}: 'settings.{key}' must be a number.")
     if "refresh_minutes" in settings and (
             isinstance(settings["refresh_minutes"], bool)
             or not isinstance(settings["refresh_minutes"], int)):
         raise ValueError(
-            f"{config_path}: 'settings.refresh_minutes' deve ser inteiro.")
+            f"{config_path}: 'settings.refresh_minutes' must be an integer.")
     photos_per_video = settings.get("photos_per_video")
     if photos_per_video is not None and (
             isinstance(photos_per_video, bool)
             or not isinstance(photos_per_video, int)
             or photos_per_video < 0):
         raise ValueError(
-            f"{config_path}: 'settings.photos_per_video' deve ser um inteiro "
-            "maior ou igual a 0, ou ficar vazio/omitido.")
+            f"{config_path}: 'settings.photos_per_video' must be an integer "
+            "greater than or equal to 0, or be empty/omitted.")
     if "city" in settings and not isinstance(settings["city"], str):
-        raise ValueError(f"{config_path}: 'settings.city' deve ser texto.")
+        raise ValueError(f"{config_path}: 'settings.city' must be text.")
     portrait_video_zoom = settings.get("portrait_video_zoom", 0)
     if (isinstance(portrait_video_zoom, bool)
             or not isinstance(portrait_video_zoom, (int, float))
             or not 0 <= portrait_video_zoom <= 2):
         raise ValueError(
-            f"{config_path}: 'settings.portrait_video_zoom' deve estar "
-            "entre 0 e 2.")
+            f"{config_path}: 'settings.portrait_video_zoom' must be "
+            "between 0 and 2.")
 
     hud_options = config.get("hud", {})
     if not isinstance(hud_options, dict):
-        raise ValueError(f"{config_path}: 'hud' deve ser um objeto.")
+        raise ValueError(f"{config_path}: 'hud' must be an object.")
     unknown_hud_options = hud_options.keys() - DEFAULT_HUD_OPTIONS.keys()
     if unknown_hud_options:
         unknown = ", ".join(sorted(unknown_hud_options))
-        raise ValueError(f"{config_path}: opção de HUD desconhecida: {unknown}")
+        raise ValueError(f"{config_path}: unknown HUD option: {unknown}")
     hud_options = {**DEFAULT_HUD_OPTIONS, **hud_options}
+    if hud_options["language"] not in HUD_LANGUAGES:
+        supported_languages = ", ".join(HUD_LANGUAGES)
+        raise ValueError(
+            f"{config_path}: 'hud.language' must be one of: "
+            f"{supported_languages}.")
     for key in ("show_seconds", "show_wind", "show_sunrise",
                 "show_current_temperature", "show_credits"):
         if not isinstance(hud_options[key], bool):
-            raise ValueError(f"{config_path}: 'hud.{key}' deve ser booleano.")
+            raise ValueError(f"{config_path}: 'hud.{key}' must be a boolean.")
     if (not isinstance(hud_options["credits_name"], str)
             or not hud_options["credits_name"].strip()):
         raise ValueError(
-            f"{config_path}: 'hud.credits_name' deve ser texto não vazio.")
+            f"{config_path}: 'hud.credits_name' must be non-empty text.")
     if hud_options["font_family"] not in FONT_FAMILIES:
         supported_fonts = ", ".join(FONT_FAMILIES)
         raise ValueError(
-            f"{config_path}: 'hud.font_family' deve ser um de: "
+            f"{config_path}: 'hud.font_family' must be one of: "
             f"{supported_fonts}.")
     for key in ("footer_opacity", "forecast_days"):
         if (isinstance(hud_options[key], bool)
                 or not isinstance(hud_options[key], int)):
-            raise ValueError(f"{config_path}: 'hud.{key}' deve ser inteiro.")
+            raise ValueError(f"{config_path}: 'hud.{key}' must be an integer.")
     if not 0 <= hud_options["footer_opacity"] <= 255:
         raise ValueError(
-            f"{config_path}: 'hud.footer_opacity' deve estar entre 0 e 255.")
+            f"{config_path}: 'hud.footer_opacity' must be between 0 and 255.")
     if not 1 <= hud_options["forecast_days"] <= 7:
         raise ValueError(
-            f"{config_path}: 'hud.forecast_days' deve estar entre 1 e 7.")
+            f"{config_path}: 'hud.forecast_days' must be between 1 and 7.")
     for key in (
             "footer_top_ratio", "margin_ratio", "font_scale",
             "forecast_font_scale", "forecast_text_row_gap_ratio"):
         value = hud_options[key]
         if (isinstance(value, bool)
                 or not isinstance(value, (int, float))):
-            raise ValueError(f"{config_path}: 'hud.{key}' deve ser numérico.")
+            raise ValueError(f"{config_path}: 'hud.{key}' must be a number.")
     if not 0.5 <= hud_options["footer_top_ratio"] <= 0.9:
         raise ValueError(
-            f"{config_path}: 'hud.footer_top_ratio' deve estar entre 0.5 e 0.9.")
+            f"{config_path}: 'hud.footer_top_ratio' must be between 0.5 and 0.9.")
     if not 0.005 <= hud_options["margin_ratio"] <= 0.1:
         raise ValueError(
-            f"{config_path}: 'hud.margin_ratio' deve estar entre 0.005 e 0.1.")
+            f"{config_path}: 'hud.margin_ratio' must be between 0.005 and 0.1.")
     if not 0.5 <= hud_options["font_scale"] <= 2:
         raise ValueError(
-            f"{config_path}: 'hud.font_scale' deve estar entre 0.5 e 2.")
+            f"{config_path}: 'hud.font_scale' must be between 0.5 and 2.")
     if not 0.8 <= hud_options["forecast_font_scale"] <= 2.5:
         raise ValueError(
-            f"{config_path}: 'hud.forecast_font_scale' deve estar "
-            "entre 0.8 e 2.5.")
+            f"{config_path}: 'hud.forecast_font_scale' must be "
+            "between 0.8 and 2.5.")
     if not 0.08 <= hud_options["forecast_text_row_gap_ratio"] <= 0.18:
         raise ValueError(
-            f"{config_path}: 'hud.forecast_text_row_gap_ratio' deve estar "
-            "entre 0.08 e 0.18.")
+            f"{config_path}: 'hud.forecast_text_row_gap_ratio' must be "
+            "between 0.08 and 0.18.")
 
     return [url.strip() for url in albums], settings, hud_options
 
 
 
 def _env_flag(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "sim")
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
 
 
 def main() -> int:
     config_parser = argparse.ArgumentParser(add_help=False)
     config_parser.add_argument(
         "--config",
-        default=str(Path(__file__).resolve().parents[2] / "config.yaml"))
+        default=str(Path(__file__).resolve().parents[1] / "config.yaml"))
     config_args, _ = config_parser.parse_known_args()
     try:
         configured_albums, settings, hud_options = load_config(
@@ -1102,39 +1198,40 @@ def main() -> int:
     orientation = settings.get("orientation", "both")
     album_urls = args.album_url or configured_albums
     if any(not url.strip() for url in album_urls):
-        parser.error("--album-url não pode ser vazio.")
+        parser.error("--album-url cannot be empty.")
     album = AlbumCollection(album_urls, args.refresh_minutes * 60)
 
     album.refresh(force=True)
     photos = select_items(album.items, "photos", orientation)
     videos = select_items(album.items, "videos", orientation)
-    print(f"{album.title}: {len(photos)} fotos, {len(videos)} vídeos")
+    print(f"{album.title}: {len(photos)} photos, {len(videos)} videos")
     unknown_orientation = sum(
         item.width is None or item.height is None for item in album.items)
     if orientation != "both" and unknown_orientation:
         print(
-            f"Aviso: {unknown_orientation} item(ns) sem dimensões conhecidas "
-            "serão mantidos na rotação para não serem descartados.")
+            f"Warning: {unknown_orientation} item(s) have unknown dimensions "
+            "and will remain in the rotation rather than being discarded.")
 
     player = find_player() if mode != "photos" else None
     if mode == "videos" and not videos:
         print(
-            f"Modo só vídeos: nenhum vídeo corresponde à orientação "
-            f"'{orientation}'. Confira a opção settings.orientation.")
+            f"Videos-only mode: no videos match orientation '{orientation}'. "
+            "Check settings.orientation.")
         return 2
     if mode == "videos" and player is None:
-        print("Modo só vídeos: nenhum player encontrado. Instale com "
-              "'sudo apt install mpv' (ou ffmpeg, que traz o ffplay).")
+        print("Videos-only mode: no player found. Install one with "
+              "'sudo apt install mpv' (or ffmpeg, which provides ffplay).")
         return 2
     if mode == "all" and videos and player is None:
-        print("Aviso: vídeos no álbum, mas mpv/ffplay não encontrado; "
-              "seguindo só com fotos. Para ativar: sudo apt install mpv")
+        print("Warning: the album contains videos, but mpv/ffplay was not "
+              "found; continuing with photos only. Install with "
+              "'sudo apt install mpv'.")
         mode = "photos"
 
     selected_items = select_items(album.items, mode, orientation)
     if not selected_items:
         print(
-            f"Nenhum item corresponde ao tipo '{mode}' e à orientação "
+            f"No items match media type '{mode}' and orientation "
             f"'{orientation}'.")
         return 2
 
@@ -1147,12 +1244,35 @@ def main() -> int:
     pygame.display.set_caption("Photo Video Digital Pi Show")
     hud = Hud(screen.get_size(), city=args.city, options=hud_options)
     weather = Weather(
-        args.lat, args.lon, forecast_days=hud_options["forecast_days"])
+        args.lat, args.lon, forecast_days=hud_options["forecast_days"],
+        language=hud_options["language"])
     photos_per_video = settings.get("photos_per_video") or 0
+    today = date.today()
+
+    def is_same_month_archive(item: MediaItem) -> bool:
+        capture_date = item.capture_date
+        return (
+            capture_date is not None
+            and capture_date.month == today.month
+            and capture_date.year < today.year
+        )
+
+    priority = (
+        is_same_month_archive
+        if settings.get("same_month_archive_priority", True)
+        else None
+    )
+    if priority is not None:
+        priority_count = sum(priority(item) for item in selected_items)
+        print(
+            f"Prioritizing {MONTHS['en'][today.month - 1]} from previous "
+            f"years: {priority_count} item(s)."
+        )
     bag = (
-        InterleavedShuffleBag(photos, videos, photos_per_video)
+        InterleavedShuffleBag(
+            photos, videos, photos_per_video, priority=priority)
         if mode == "all" and photos_per_video > 0
-        else ShuffleBag(selected_items)
+        else ShuffleBag(selected_items, priority=priority)
     )
 
     shown = 0
@@ -1178,7 +1298,7 @@ def main() -> int:
                 orientation=orientation,
             )
         except (RuntimeError, TimeoutError, OSError) as exc:
-            print(f"Falha na troca de vídeos com mpv: {exc}")
+            print(f"Could not switch videos with mpv: {exc}")
             pygame.quit()
             return 1
         pygame.quit()
@@ -1226,8 +1346,8 @@ def main() -> int:
         if next_preloaded is None and fade_started is None:
             try:
                 next_preloaded = fetch_next()
-            except Exception as exc:
-                print(f"Falha ao pré-carregar próximo item: {exc}")
+            except (OSError, requests.RequestException, ValueError) as exc:
+                print(f"Could not preload the next item: {exc}")
                 next_preloaded = None
                 time.sleep(1)  # Back off; current photo stays on screen.
 
@@ -1238,8 +1358,8 @@ def main() -> int:
             if item.is_video:
                 # The pygame HUD is sent as a transparent bitmap overlay.
                 duration = item.duration_seconds
-                print(f"Vídeo {shown}: "
-                      f"{duration:.0f}s" if duration else f"Vídeo {shown}")
+                print(f"Video {shown}: "
+                      f"{duration:.0f}s" if duration else f"Video {shown}")
                 play_video(
                     video_url(item.url, args.video_quality),
                     duration_seconds=duration,
@@ -1277,8 +1397,8 @@ def main() -> int:
             try:
                 bag.set_items(
                     select_items(album.refresh(), mode, orientation))
-            except Exception:
-                pass
+            except (requests.RequestException, ValueError) as exc:
+                print(f"Could not refresh the album: {exc}")
 
         if current_surface is not None:
             if previous_surface is not None and fade_started is not None:

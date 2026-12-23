@@ -1,27 +1,29 @@
 """Unit tests for the shared-album parser. No network access."""
 
 import os
+import random
 import unittest
 import tempfile
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from image_slideshow.shared_album import (
+from shared_album import (
     MediaItem, base_id, display_url, extract_media_items, extract_photo_urls,
     extract_title, select_items, video_url,
 )
-from image_slideshow.slideshow_pi import (
-    AlbumCollection, InterleavedShuffleBag, WEATHER_EMOJI, Weather,
-    _portrait_zoom, _video_hud_text, compose_frame, load_config,
+from slideshow_pi import (
+    AlbumCollection, ForecastDay, InterleavedShuffleBag, WEATHER_EMOJI, Weather,
+    ShuffleBag, _portrait_zoom, _video_hud_text, compose_frame, load_config,
     photo_fetch_size, wind_direction,
 )
-from image_slideshow.video_player import (
+from video_player import (
     MpvSession, build_command, build_playlist_command, play_seconds,
 )
 
 SYNTHETIC_HTML = """
-<html><head><title>Gatinhos - Google Photos</title>
-<meta property="og:title" content="Gatinhos">
+<html><head><title>Cats - Google Photos</title>
+<meta property="og:title" content="Cats">
 </head><body>
 <script>
 var data = [
@@ -75,11 +77,11 @@ class TestUrls(unittest.TestCase):
 
 class TestTitle(unittest.TestCase):
     def test_prefers_og_title(self):
-        self.assertEqual(extract_title(SYNTHETIC_HTML), "Gatinhos")
+        self.assertEqual(extract_title(SYNTHETIC_HTML), "Cats")
 
     def test_falls_back_to_title_tag_without_suffix(self):
-        html = "<title>Familia 2026 - Google Photos</title>"
-        self.assertEqual(extract_title(html), "Familia 2026")
+        html = "<title>Family 2026 - Google Photos</title>"
+        self.assertEqual(extract_title(html), "Family 2026")
 
     def test_default_when_missing(self):
         self.assertEqual(extract_title("<html></html>"), "Google Photos")
@@ -90,7 +92,7 @@ class TestTitle(unittest.TestCase):
 # [lh3_url, width, height, ...] and video items carry the metadata
 # key '76647426' = [duration_ms, null, width, height, ...] in item[9].
 DS1_HTML = """
-<html><head><title>Familia - Google Photos</title></head><body>
+<html><head><title>Family - Google Photos</title></head><body>
 <script>AF_initDataCallback({key: 'ds:1', hash: '2', data:[null,[
 ["AF1QipFoto1",["https://lh3.googleusercontent.com/pw/AP1GczFOTO1",3060,4080,null,null,null,null,null,[null,null,1],[8221548]],1700000000000,"hash1",-10800000,1700000001000,["AF1QipDono"],[[2],[8]],2,{"15":289830,"101428965":[0,"abc"]}],
 ["AF1QipVideo1",["https://lh3.googleusercontent.com/pw/AP1GczVIDEO1",1920,1080,null,null,null,null,null,[null,null,1]],1700000100000,"hash2",-10800000,1700000101000,["AF1QipDono"],[[2],[8]],2,{"15":272764,"76647426":[30595,null,1920,1080,null,4,134,null,[[1,null,1920,1080]],0,null,null,null,["https://lh3.googleusercontent.com/pw/AP1GczVIDEO1"]]}],
@@ -111,6 +113,8 @@ class TestExtractMediaItems(unittest.TestCase):
         self.assertEqual(len(photos), 1)
         self.assertAlmostEqual(videos[0].duration_seconds, 30.595)
         self.assertEqual((videos[0].width, videos[0].height), (1920, 1080))
+        self.assertEqual(photos[0].capture_date, date(2023, 11, 14))
+        self.assertEqual(videos[0].capture_date, date(2023, 11, 14))
         self.assertIsNone(photos[0].duration_seconds)
 
     def test_fallback_without_ds1_treats_everything_as_photo(self):
@@ -170,9 +174,11 @@ class TestConfig(unittest.TestCase):
             "  portrait_video_zoom: 0.4\n"
             "  video_quality: m18\n"
             "  video_muted: true\n"
+            "  same_month_archive_priority: true\n"
             "  windowed: true\n"
             "  orientation: portrait\n"
             "hud:\n"
+            "  language: en\n"
             "  footer_opacity: 40\n"
             "  forecast_days: 3\n"
             "  forecast_font_scale: 1.5\n"
@@ -195,8 +201,10 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(settings["portrait_video_zoom"], 0.4)
         self.assertEqual(settings["video_quality"], "m18")
         self.assertTrue(settings["video_muted"])
+        self.assertTrue(settings["same_month_archive_priority"])
         self.assertTrue(settings["windowed"])
         self.assertEqual(settings["orientation"], "portrait")
+        self.assertEqual(hud["language"], "en")
         self.assertEqual(hud["footer_opacity"], 40)
         self.assertEqual(hud["forecast_days"], 3)
         self.assertEqual(hud["forecast_font_scale"], 1.5)
@@ -212,6 +220,22 @@ class TestConfig(unittest.TestCase):
             config_file.flush()
 
             with self.assertRaisesRegex(ValueError, "albums"):
+                load_config(config_file.name)
+
+    def test_rejects_non_boolean_archive_priority(self):
+        config_content = (
+            "albums:\n"
+            "  - https://photos.app.goo.gl/one\n"
+            "settings:\n"
+            "  same_month_archive_priority: \"yes\"\n"
+        )
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".yaml") as config_file:
+            config_file.write(config_content)
+            config_file.flush()
+
+            with self.assertRaisesRegex(
+                    ValueError, "same_month_archive_priority"):
                 load_config(config_file.name)
 
     def test_rejects_invalid_orientation(self):
@@ -242,6 +266,21 @@ class TestConfig(unittest.TestCase):
             config_file.flush()
 
             with self.assertRaisesRegex(ValueError, "footer_opacity"):
+                load_config(config_file.name)
+
+    def test_rejects_unsupported_hud_language(self):
+        config_content = (
+            "albums:\n"
+            "  - https://photos.app.goo.gl/one\n"
+            "hud:\n"
+            "  language: es\n"
+        )
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".yaml") as config_file:
+            config_file.write(config_content)
+            config_file.flush()
+
+            with self.assertRaisesRegex(ValueError, "hud.language"):
                 load_config(config_file.name)
 
     def test_rejects_invalid_forecast_font_scale(self):
@@ -379,6 +418,53 @@ class TestConfig(unittest.TestCase):
         ][:10]
         self.assertEqual(len(set(first_ten_photos)), 10)
 
+    def test_shuffle_bag_prioritizes_same_month_archives_without_repeats(self):
+        archived = MediaItem(
+            "archive", capture_date=date(2023, 11, 14))
+        current = MediaItem(
+            "current", capture_date=date(2026, 11, 14))
+        other_month = MediaItem(
+            "other-month", capture_date=date(2024, 10, 14))
+        bag = ShuffleBag(
+            [current, other_month, archived],
+            rng=random.Random(3),
+            priority=lambda item: (
+                item.capture_date is not None
+                and item.capture_date.month == 11
+                and item.capture_date.year < 2026
+            ),
+        )
+
+        self.assertEqual(bag.next(), archived)
+        self.assertEqual({bag.next(), bag.next()}, {current, other_month})
+
+    def test_interleaved_bag_prioritizes_archived_photos_and_videos(self):
+        archived_photo = MediaItem(
+            "old-photo", capture_date=date(2023, 11, 14))
+        recent_photo = MediaItem(
+            "recent-photo", capture_date=date(2026, 11, 14))
+        archived_video = MediaItem(
+            "old-video", True, capture_date=date(2024, 11, 14))
+        recent_video = MediaItem(
+            "recent-video", True, capture_date=date(2026, 10, 14))
+        priority = lambda item: (
+            item.capture_date is not None
+            and item.capture_date.month == 11
+            and item.capture_date.year < 2026
+        )
+        bag = InterleavedShuffleBag(
+            [archived_photo, recent_photo],
+            [archived_video, recent_video],
+            photos_per_video=1,
+            rng=random.Random(4),
+            priority=priority,
+        )
+
+        self.assertEqual(
+            [bag.next() for _ in range(4)],
+            [archived_photo, archived_video, recent_photo, recent_video],
+        )
+
     def test_interleaved_shuffle_bag_handles_single_media_type(self):
         photos = [MediaItem("p1", False), MediaItem("p2", False)]
         only_photos = InterleavedShuffleBag(photos, [], photos_per_video=6)
@@ -404,17 +490,17 @@ class TestConfig(unittest.TestCase):
         collection = AlbumCollection.__new__(AlbumCollection)
         collection.albums = [
             SimpleNamespace(
-                title="Primeiro álbum",
+                title="First album",
                 refresh=lambda force=False: [first_item]),
             SimpleNamespace(
-                title="Segundo álbum",
+                title="Second album",
                 refresh=lambda force=False: [duplicate_item, second_item]),
         ]
 
         items = collection.refresh(force=True)
 
         self.assertEqual(items, [first_item, second_item])
-        self.assertEqual(collection.title, "2 álbuns")
+        self.assertEqual(collection.title, "2 albums")
 
 
 class TestWeather(unittest.TestCase):
@@ -438,7 +524,7 @@ class TestWeather(unittest.TestCase):
         }
         weather = Weather(-25.4, -49.2)
         with patch(
-                "image_slideshow.slideshow_pi.requests.get",
+                "slideshow_pi.requests.get",
                 return_value=response) as get:
             weather.refresh()
 
@@ -516,6 +602,21 @@ class TestVideoPlayer(unittest.TestCase):
         self.assertNotIn("--loop-playlist=inf", cmd)
         self.assertNotIn("--window-minimized=yes", cmd)
 
+    def test_mpv_wait_for_frame_updates_hud_while_loading(self):
+        session = MpvSession.__new__(MpvSession)
+        session._events = []
+        session._receive = Mock(
+            side_effect=lambda deadline: session._events.append(
+                {"event": "playback-restart"}))
+        session._command = Mock()
+        update_hud = Mock()
+
+        session.wait_for_frame(on_wait=update_hud)
+
+        update_hud.assert_called_once_with()
+        session._command.assert_called_once_with(
+            "set_property", "pause", True)
+
     def test_mpv_playlist_accepts_initial_portrait_zoom(self):
         cmd = build_playlist_command(
             ["https://example.invalid/portrait=m18"], "/tmp/mpv.sock",
@@ -574,20 +675,24 @@ class TestVideoPlayer(unittest.TestCase):
         session = MpvSession.__new__(MpvSession)
         session._command = Mock()
 
-        session.show_text("HUD de teste", 1200)
+        session.show_text("Test HUD", 1200)
 
         session._command.assert_called_once_with(
-            "show-text", "HUD de teste", 1200, 1)
+            "show-text", "Test HUD", 1200, 1)
 
-    def test_video_hud_text_fallback_includes_weather(self):
+    def test_video_hud_text_fallback_is_localized(self):
         weather = Weather(0, 0)
         weather.temperature = 21
         weather.code = 0
         weather.wind_speed = 3
         weather.wind_direction_degrees = 90
+        weather.forecast = [
+            ForecastDay(date.today(), 0, 22, 12, 0, "06:30")
+        ]
         hud = SimpleNamespace(
             city="Porto",
             options={
+                "language": "pt",
                 "show_current_temperature": True,
                 "show_wind": True,
                 "show_sunrise": True,
@@ -595,9 +700,20 @@ class TestVideoPlayer(unittest.TestCase):
             },
         )
 
-        text = _video_hud_text(hud, weather)
+        portuguese_text = _video_hud_text(hud, weather)
 
-        self.assertIn("Porto · 21° · céu limpo · vento 3 m/s L", text)
+        self.assertIn(
+            "Porto · 21° · céu limpo · vento 3 m/s L", portuguese_text)
+        self.assertIn("nascer do sol 06:30", portuguese_text)
+        self.assertIn("Hoje 22°/12°", portuguese_text)
+
+        hud.options["language"] = "en"
+        english_text = _video_hud_text(hud, weather)
+
+        self.assertIn(
+            "Porto · 21° · clear sky · wind 3 m/s E", english_text)
+        self.assertIn("sunrise 06:30", english_text)
+        self.assertIn("Today 22°/12°", english_text)
 
     def test_play_seconds_caps_at_max(self):
         self.assertEqual(play_seconds(30.5, 60), 30.5)

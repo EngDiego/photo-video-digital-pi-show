@@ -166,11 +166,11 @@ class MpvSession:
                 except (FileNotFoundError, ConnectionRefusedError):
                     if self.process.poll() is not None:
                         raise RuntimeError(
-                            f"mpv encerrou durante a inicialização "
-                            f"(código {self.process.returncode})")
+                            f"mpv exited during startup "
+                            f"(exit code {self.process.returncode})")
                     if time.monotonic() >= deadline:
                         raise TimeoutError(
-                            "mpv não abriu o canal IPC em 10 segundos")
+                            "mpv did not open the IPC socket within 10 seconds")
                     time.sleep(0.05)
         except Exception:
             if hasattr(self, "process") and self.process.poll() is None:
@@ -191,10 +191,10 @@ class MpvSession:
             except socket.timeout:
                 if self.process.poll() is not None:
                     raise RuntimeError(
-                        f"mpv encerrou (código {self.process.returncode})")
+                        f"mpv exited (exit code {self.process.returncode})")
                 continue
             if not data:
-                raise RuntimeError("mpv fechou o canal IPC")
+                raise RuntimeError("mpv closed the IPC socket")
             self._buffer += data.decode("utf-8", errors="replace")
             while "\n" in self._buffer:
                 line, self._buffer = self._buffer.split("\n", 1)
@@ -207,7 +207,7 @@ class MpvSession:
                 elif "request_id" in message:
                     self._responses[message["request_id"]] = message
             return
-        raise TimeoutError("tempo esgotado aguardando resposta do mpv")
+        raise TimeoutError("Timed out waiting for an mpv response")
 
     def _command(self, *args) -> object | None:
         self._next_request_id += 1
@@ -226,12 +226,18 @@ class MpvSession:
         response = self._responses.pop(request_id)
         if response.get("error") != "success":
             raise RuntimeError(
-                f"Comando do mpv falhou: {response.get('error')}")
+                f"mpv command failed: {response.get('error')}")
         return response.get("data")
 
-    def wait_for_frame(self, timeout: float = 120) -> None:
+    def wait_for_frame(self, timeout: float = 120, *,
+                       on_wait: Callable[[], None] | None = None) -> None:
         deadline = time.monotonic() + timeout
+        next_update = 0.0
         while time.monotonic() < deadline:
+            now = time.monotonic()
+            if on_wait is not None and now >= next_update:
+                on_wait()
+                next_update = now + 1
             if any(event.get("event") == "playback-restart"
                    for event in self._events):
                 self._events = [
@@ -243,7 +249,7 @@ class MpvSession:
                 self._receive(min(deadline, time.monotonic() + 0.2))
             except TimeoutError:
                 continue
-        raise TimeoutError("mpv não iniciou a reprodução em 120 segundos")
+        raise TimeoutError("mpv did not start playback within 120 seconds")
 
     def show(self, *, muted: bool) -> None:
         if self.window_id is None:
@@ -267,7 +273,7 @@ class MpvSession:
         expected_size = width * height * 4
         if len(bgra) != expected_size:
             raise ValueError(
-                f"overlay tem {len(bgra)} bytes; esperado {expected_size}")
+                f"overlay has {len(bgra)} bytes; expected {expected_size}")
         overlay_path = os.path.join(self._temp_dir.name, "hud.bgra")
         with open(overlay_path, "wb") as overlay_file:
             overlay_file.write(bgra)
@@ -327,7 +333,23 @@ def play_video(url: str, *, duration_seconds: float | None = None,
             muted=muted, hidden=False, loop_playlist=False,
             window_id=window_id, video_zoom=video_zoom)
         try:
-            session.wait_for_frame()
+            startup_hud_error_logged = False
+
+            def update_startup_hud() -> None:
+                nonlocal startup_hud_error_logged
+                try:
+                    if overlay_image is not None:
+                        bgra, width, height = overlay_image()
+                        session.update_overlay(bgra, width, height)
+                    elif overlay_text is not None:
+                        session.show_text(overlay_text())
+                except (OSError, RuntimeError, TimeoutError) as exc:
+                    if not startup_hud_error_logged:
+                        print(
+                            f"HUD unavailable while the video loads: {exc}")
+                        startup_hud_error_logged = True
+
+            session.wait_for_frame(on_wait=update_startup_hud)
             session.show(muted=muted)
             last_overlay_update = 0.0
             while session.process.poll() is None:
@@ -344,24 +366,25 @@ def play_video(url: str, *, duration_seconds: float | None = None,
                     except (OSError, RuntimeError, TimeoutError) as exc:
                         if overlay_image is not None:
                             print(
-                                "Camada gráfica do HUD indisponível; "
-                                f"usando texto do mpv: {exc}")
+                                "Bitmap HUD overlay unavailable; "
+                                f"falling back to mpv text: {exc}")
                             overlay_image = None
                             if overlay_text is not None:
                                 try:
                                     session.show_text(overlay_text())
                                 except (OSError, RuntimeError, TimeoutError) as osd_exc:
                                     print(
-                                        "HUD textual do mpv indisponível: "
+                                        "mpv text HUD unavailable: "
                                         f"{osd_exc}")
                                     overlay_text = None
                         else:
-                            print(f"HUD textual do mpv indisponível: {exc}")
+                            print(f"mpv text HUD unavailable: {exc}")
                             overlay_text = None
                     last_overlay_update = now
                 time.sleep(0.1)
         except (OSError, RuntimeError, TimeoutError) as exc:
-            print(f"Falha ao iniciar mpv com HUD; tentando modo simples: {exc}")
+            print(f"Could not start mpv with HUD; falling back to basic "
+                  f"playback: {exc}")
             session.close()
             cmd = build_command(
                 "mpv", url, max_seconds=max_seconds,
@@ -372,7 +395,7 @@ def play_video(url: str, *, duration_seconds: float | None = None,
             try:
                 subprocess.run(cmd, timeout=timeout, check=False)
             except subprocess.TimeoutExpired:
-                print("Vídeo demorou demais e foi interrompido; seguindo.")
+                print("Video timed out and was stopped; continuing.")
             except OSError as fallback_exc:
                 print(f"Falha ao executar mpv: {fallback_exc}")
         finally:
@@ -405,9 +428,9 @@ def play_video(url: str, *, duration_seconds: float | None = None,
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-                print("Vídeo demorou demais e foi interrompido; seguindo.")
+                print("Video timed out and was stopped; continuing.")
                 break
             time.sleep(0.1)
     except OSError as exc:
-        print(f"Falha ao executar {player}: {exc}")
+        print(f"Could not run {player}: {exc}")
     return True

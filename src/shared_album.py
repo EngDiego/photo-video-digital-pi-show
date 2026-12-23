@@ -1,4 +1,4 @@
-"""Extract photo/video items from a public Google Photos shared album.
+"""Parse photo and video items from a public Google Photos shared album.
 
 Why this exists
 ---------------
@@ -22,6 +22,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
 
 import requests
 
@@ -93,16 +94,38 @@ class MediaItem:
     duration_seconds: float | None = None
     width: int | None = None
     height: int | None = None
+    capture_date: date | None = None
 
 
 # In the album page's embedded data (the 'ds:1' AF_initDataCallback
 # chunk), each item is a positional array:
 #   item[1] = [lh3_url, width, height, ...]
+#   item[2] = capture timestamp in milliseconds; item[3] = timezone offset
 #   item[9] = metadata dict; video items carry key '76647426' whose
 #             value is [duration_ms, null, width, height, ...]
 # Photos do not have that key. This is reverse-engineered from the
 # public page, not an official API, and can change without notice.
 _VIDEO_META_KEY = "76647426"
+
+
+def _capture_date(raw: list) -> date | None:
+    """Read the item's date and timezone offset from the album data."""
+    if len(raw) < 3:
+        return None
+    timestamp = raw[2]
+    offset = raw[3] if len(raw) > 3 else 0
+    if (isinstance(timestamp, bool)
+            or not isinstance(timestamp, (int, float))
+            or timestamp <= 0):
+        return None
+    if (isinstance(offset, bool)
+            or not isinstance(offset, (int, float))):
+        offset = 0
+    try:
+        return datetime.fromtimestamp(
+            (timestamp + offset) / 1000, timezone.utc).date()
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _extract_ds1_items(page_html: str) -> list | None:
@@ -174,8 +197,14 @@ def _item_from_ds1(raw) -> MediaItem | None:
                 and isinstance(video_meta[0], (int, float))
                 and video_meta[0] > 0):
             duration = video_meta[0] / 1000.0
-    return MediaItem(url=base_id(_clean(url)), is_video=is_video,
-                     duration_seconds=duration, width=width, height=height)
+    return MediaItem(
+        url=base_id(_clean(url)),
+        is_video=is_video,
+        duration_seconds=duration,
+        width=width,
+        height=height,
+        capture_date=_capture_date(raw),
+    )
 
 
 def extract_media_items(page_html: str) -> list[MediaItem]:
