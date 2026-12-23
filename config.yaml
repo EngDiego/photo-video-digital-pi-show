@@ -1,9 +1,9 @@
 # Google Photos album links; all albums are included in the same rotation.
 albums:
-  - https://photos.app.goo.gl/YOUR_ALBUM # Add more links as additional list items.
+- https://photos.app.goo.gl/YOUR_ALBUM # Add more links as additional list items.
 
 settings:
-  image_interval_seconds: 10 # Seconds each photo remains on screen (number > 0).
+  image_interval_seconds: 15 # Seconds each photo remains on screen (number > 0).
   lat: 51.5072 # Latitude for the weather forecast (e.g. -25.4284).
   lon: -0.1276 # Longitude for the weather forecast (e.g. -49.2733).
   city: London # City name displayed in the HUD.

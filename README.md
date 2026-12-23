@@ -44,7 +44,10 @@ display.
   video quality, zoom, and audio are configurable.
 - When using mpv, the pygame HUD is rendered over the video as a transparent
   bitmap where supported. On display backends that do not support the bitmap
-  overlay, the slideshow falls back to mpv's text OSD.
+  overlay, or if mpv reports an overlay error while loading, the slideshow
+  falls back to mpv's text OSD and refreshes it throughout playback. If mpv's
+  IPC connection itself fails, the video player reports the error and retries
+  with standard mpv playback.
 - The HUD is refreshed while mpv waits for a video's first frame, then updated
   during playback. This keeps the clock and weather visible during slow video
   startup, including portrait videos.
@@ -52,7 +55,10 @@ display.
   and optional credits. Its language can be set to Portuguese (`pt`) or
   English (`en`); the default is Portuguese to preserve existing displays.
   Fonts, sizes, layout, forecast length, and individual elements are
-  configurable.
+  configurable. A smaller label at the upper-right identifies the item as a
+  photo or video and shows its capture date (`DD/MM/YYYY`) and/or location
+  only when those values exist in the shared-album metadata; missing values
+  are omitted rather than replaced with the current date or another guess.
 - Weather data comes from [Open-Meteo](https://open-meteo.com/), requires no
   API key, and is cached for 30 minutes by default.
 - The `setup_autostart.sh` script configures the slideshow to start with a
@@ -64,7 +70,8 @@ display.
 the public page. It filters profile images, deduplicates items, and reads
 dimensions and media type from the page's embedded `ds:1` data. A video
 record includes its duration and poster URL. The parser also reads an
-available timestamp and timezone offset for archive prioritization.
+available timestamp and timezone offset for archive prioritization, along
+with an explicitly named place or geographic coordinates when provided.
 
 The `ds:1` structure and video URLs are undocumented implementation details
 of the public Google Photos page, not an official API. If Google changes the
@@ -89,9 +96,12 @@ These behaviors are not guaranteed by an official API and may change.
 The video player keeps a bounded cache in memory and does not write videos to
 disk. In videos-only mode, mpv can keep one process and preload the next
 playlist item. ffplay plays videos sequentially. Videos longer than
-`video_max_seconds` are stopped at the configured limit. If neither player
-is installed, video items are skipped in mixed mode; videos-only mode reports
-the missing player and exits.
+`video_max_seconds` are stopped at the configured limit, measured by the
+player after playback begins rather than while the stream is loading. A
+separate wall-clock watchdog allows up to 120 seconds for startup before it
+can stop an unresponsive player. If neither player is installed, video items
+are skipped in mixed mode; videos-only mode reports the missing player and
+exits.
 
 ## Installation and autostart
 
