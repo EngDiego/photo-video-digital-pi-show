@@ -20,9 +20,11 @@ include = [
     "src/shared_album.py",
     "src/slideshow_pi.py",
     "src/video_player.py",
+    "src/healthcheck.py",
 ]
 
 [tool.hatch.build.targets.wheel.force-include]
 "src/shared_album.py" = "shared_album.py"
 "src/slideshow_pi.py" = "slideshow_pi.py"
 "src/video_player.py" = "video_player.py"
+"src/healthcheck.py" = "healthcheck.py"

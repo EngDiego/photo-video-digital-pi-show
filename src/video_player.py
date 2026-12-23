@@ -122,7 +122,7 @@ def build_playlist_command(urls: list[str], socket_path: str, *,
         f"--demuxer-max-bytes={DEMUXER_MAX_BYTES}",
         f"--demuxer-max-back-bytes={DEMUXER_MAX_BACK_BYTES}",
         f"--length={max_seconds:g}",
-        "--keep-open=always" if loop_playlist else "--keep-open=no",
+        "--keep-open=no",
         "--osd-level=1",
         f"--input-ipc-server={socket_path}",
     ]
@@ -325,7 +325,9 @@ def _play_with_text_hud(session: MpvSession, *,
                         overlay_text: Callable[[], str] | None,
                         muted: bool,
                         stop_requested: Callable[[], bool] | None,
-                        deadline: float) -> bool:
+                        deadline: float,
+                        on_failure: Callable[[str], None] | None = None
+                        ) -> bool:
     """Keep a video's HUD visible using mpv's OSD if bitmap setup fails."""
     if overlay_text is None or session.process.poll() is not None:
         return False
@@ -338,6 +340,8 @@ def _play_with_text_hud(session: MpvSession, *,
                 break
             now = time.monotonic()
             if now >= deadline:
+                if on_failure is not None:
+                    on_failure("Video playback exceeded its watchdog timeout.")
                 session.process.terminate()
                 try:
                     session.process.wait(timeout=3)
@@ -363,7 +367,8 @@ def play_video(url: str, *, duration_seconds: float | None = None,
                overlay_text: Callable[[], str] | None = None,
                window_id: int | None = None,
                stop_requested: Callable[[], bool] | None = None,
-               video_zoom: float = 0) -> bool:
+               video_zoom: float = 0,
+               on_failure: Callable[[str], None] | None = None) -> bool:
     """Play one video by streaming; block until it ends or times out.
 
     Returns True if a player ran (even if it exited with an error,
@@ -446,11 +451,33 @@ def play_video(url: str, *, duration_seconds: float | None = None,
             if (session is not None
                     and _play_with_text_hud(
                         session, overlay_text=overlay_text, muted=muted,
-                        stop_requested=stop_requested, deadline=deadline)):
+                        stop_requested=stop_requested, deadline=deadline,
+                        on_failure=on_failure)):
                 return True
             if session is not None:
                 session.close()
                 session = None
+            retry_session = None
+            try:
+                retry_session = MpvSession(
+                    [url], max_seconds=max_seconds,
+                    fullscreen=fullscreen, muted=muted, hidden=False,
+                    loop_playlist=False, window_id=window_id,
+                    video_zoom=video_zoom)
+                if overlay_text is not None:
+                    retry_session.wait_for_frame(
+                        on_wait=lambda: retry_session.show_text(
+                            overlay_text()))
+                    if _play_with_text_hud(
+                            retry_session, overlay_text=overlay_text,
+                            muted=muted, stop_requested=stop_requested,
+                            deadline=deadline, on_failure=on_failure):
+                        return True
+            except (OSError, RuntimeError, TimeoutError) as retry_exc:
+                print(f"mpv text HUD retry failed: {retry_exc}")
+            finally:
+                if retry_session is not None:
+                    retry_session.close()
             cmd = build_command(
                 "mpv", url, max_seconds=max_seconds,
                 fullscreen=fullscreen, muted=muted,
@@ -460,6 +487,9 @@ def play_video(url: str, *, duration_seconds: float | None = None,
             try:
                 subprocess.run(cmd, timeout=timeout, check=False)
             except subprocess.TimeoutExpired:
+                if on_failure is not None:
+                    on_failure(
+                        "Video playback exceeded its watchdog timeout.")
                 print("Video timed out and was stopped; continuing.")
             except OSError as fallback_exc:
                 print(f"Could not run mpv: {fallback_exc}")
@@ -487,6 +517,8 @@ def play_video(url: str, *, duration_seconds: float | None = None,
                     process.wait()
                 break
             if time.monotonic() >= deadline:
+                if on_failure is not None:
+                    on_failure("Video playback exceeded its watchdog timeout.")
                 process.terminate()
                 try:
                     process.wait(timeout=3)

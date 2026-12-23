@@ -35,3 +35,8 @@ hud:
   show_current_temperature: true # true = show current temperature; false = hide it.
   show_credits: true # true = show credits in the lower-right corner; false = hide them.
   credits_name: Photo Video Digital Pi Show # Non-empty credit label; copyright year is automatic.
+
+healthchecks:
+  enabled: true # Enable healthchecks.io heartbeat and failure notifications.
+  interval_seconds: 300 # Heartbeat interval in seconds.
+  ping_url_env: https://hc-ping.com/ID_HEALTHCHECKS # Private URL; this config file is ignored by Git.
